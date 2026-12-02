@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -333,14 +334,26 @@ func (t *secureDNSFailoverTransport) Exchange(ctx context.Context, message *mDNS
 	}
 
 	var attemptErrs []error
-	for _, upstreamTag := range t.upstreamTags {
+	for index, upstreamTag := range t.upstreamTags {
+		if err := ctx.Err(); err != nil {
+			attemptErrs = append(attemptErrs, err)
+			break
+		}
+		attemptCtx := ctx
+		cancel := func() {}
+		if deadline, ok := ctx.Deadline(); ok {
+			// Reserve a share of the remaining deadline for each fallback.
+			attemptCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(t.upstreamTags)-index))
+		}
 		upstream, ok := t.manager.Transport(upstreamTag)
 		if !ok || upstream == nil {
+			cancel()
 			attemptErrs = append(attemptErrs, fmt.Errorf("%s: transport not found", upstreamTag))
 			continue
 		}
 
-		response, err := upstream.Exchange(ctx, message.Copy())
+		response, err := upstream.Exchange(attemptCtx, message.Copy())
+		cancel()
 		if err == nil && shouldAcceptSecureDNSResponse(response) {
 			return response, nil
 		}
