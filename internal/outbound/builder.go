@@ -184,6 +184,8 @@ func (b *SingboxBuilder) build(rawOptions json.RawMessage, upstream adapter.Outb
 		})
 	}
 
+	preferLiteGRPCTransport(outboundConfig.Options)
+
 	// 2. Create the outbound instance via the registry.
 	logger := b.logFactory.NewLogger("outbound/" + outboundConfig.Type)
 	ob, err := b.registry.CreateOutbound(
