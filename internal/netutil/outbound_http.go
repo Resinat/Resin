@@ -66,11 +66,31 @@ func HTTPGetViaOutbound(
 		}
 	}()
 
+	// net/http detaches in-flight dials, including the TLS handshake, from the
+	// request context so a later request could reuse the connection. This
+	// transport is single-use, so nothing ever would: on a stream transport
+	// that ignores deadlines (e.g. gRPC/H2 tunnels to a dead node) the
+	// handshake would block forever and leak the conn. Tie every dialed conn
+	// to the request context instead.
+	var dialed sync.Map // net.Conn -> struct{}
+	stopCloser := context.AfterFunc(ctx, func() {
+		dialed.Range(func(k, _ any) bool {
+			_ = k.(net.Conn).Close()
+			return true
+		})
+	})
+	defer stopCloser()
+
 	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := outbound.DialContext(WithoutHTTPTrace(ctx), network, M.ParseSocksaddr(addr))
+		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := outbound.DialContext(WithoutHTTPTrace(dialCtx), network, M.ParseSocksaddr(addr))
 			if err != nil {
 				return nil, err
+			}
+			dialed.Store(conn, struct{}{})
+			if ctx.Err() != nil {
+				_ = conn.Close()
+				return nil, context.Cause(ctx)
 			}
 			// Target TLS setup precedes GotConn and may fail. Retain the actual
 			// proxy connection's identity as soon as its dial has completed.
