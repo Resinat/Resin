@@ -19,6 +19,7 @@ import { ToastContainer } from "../../components/ui/Toast";
 import { useToast } from "../../hooks/useToast";
 import { useI18n } from "../../i18n";
 import { formatApiErrorMessage } from "../../lib/error-message";
+import { readPageSize, savePageSize } from "../../lib/page-size";
 import { formatDateTime, formatGoDuration, formatRelativeTime } from "../../lib/time";
 import {
   cleanupSubscriptionCircuitOpenNodes,
@@ -28,7 +29,7 @@ import {
   refreshSubscription,
   updateSubscription,
 } from "./api";
-import type { Subscription } from "./types";
+import type { PageResponse, Subscription } from "./types";
 
 type EnabledFilter = "all" | "enabled" | "disabled";
 type SubscriptionSourceType = "remote" | "local";
@@ -42,6 +43,12 @@ const SUBSCRIPTION_SOURCE_TABS: Array<{ key: SubscriptionSourceType; label: stri
   { key: "local", label: "本地", hint: "直接填写订阅文本，不经过网络拉取" },
 ];
 
+const SUBSCRIPTION_CHAIN_MODES = [
+  { value: "off", label: "关", shortLabel: "关" },
+  { value: "relay", label: "允许作为线路节点", shortLabel: "线路" },
+  { value: "landing", label: "仅通过线路节点落地", shortLabel: "落地" },
+] as const;
+
 const subscriptionCreateSchema = z.object({
   name: z.string().trim().min(1, "订阅名称不能为空"),
   source_type: z.enum(["remote", "local"]),
@@ -52,6 +59,8 @@ const subscriptionCreateSchema = z.object({
   enabled: z.boolean(),
   ephemeral: z.boolean(),
   incremental_alive_nodes: z.boolean(),
+  default_routing_disabled: z.boolean(),
+  chain_mode: z.enum(["off", "relay", "landing"]),
 }).superRefine((value, ctx) => {
   const url = value.url.trim();
   const content = value.content.trim();
@@ -74,12 +83,16 @@ const subscriptionEditSchema = subscriptionCreateSchema;
 
 type SubscriptionCreateForm = z.infer<typeof subscriptionCreateSchema>;
 type SubscriptionEditForm = z.infer<typeof subscriptionEditSchema>;
+type SubscriptionChainMode = SubscriptionEditForm["chain_mode"];
 const EMPTY_SUBSCRIPTIONS: Subscription[] = [];
-const PAGE_SIZE_OPTIONS = [10, 20, 50, 100] as const;
+const PAGE_SIZE_OPTIONS = [10, 20, 50, 100, 200, 500] as const;
 const LOCAL_SOURCE_UPDATE_INTERVAL = "12h";
 const SUBSCRIPTION_DISABLE_HINT = "禁用订阅后，相关节点不会参与平台路由、健康统计或自动探测。";
+const SUBSCRIPTION_DEFAULT_ROUTING_HINT = "默认不被平台路由，只有平台明确在正则过滤规则匹配到此订阅的节点才接受路由。";
 const SUBSCRIPTION_EPHEMERAL_HINT = "临时订阅的非健康节点会在一段时间后被自动删除。订阅本身不会被删除。";
 const SUBSCRIPTION_INCREMENTAL_HINT = "开启后刷新时保留当前仍存活的旧节点，仅清理失效旧节点，并合并新订阅内容；关闭后仅保留刷新后的订阅内容。";
+const SUBSCRIPTION_CHAIN_HINT = "线路节点负责中转，落地节点负责最终出口。节点属于多个订阅时，线路节点设置优先。";
+const SUBSCRIPTION_CHAIN_CHANGE_HINT = "修改链式代理角色可能中断已有连接。";
 
 function extractHostname(url: string): string {
   try {
@@ -87,6 +100,56 @@ function extractHostname(url: string): string {
   } catch {
     return url;
   }
+}
+
+function subscriptionChainMode(subscription: Subscription): SubscriptionChainMode {
+  return subscription.chain_relay ? "relay" : subscription.chain_proxy ? "landing" : "off";
+}
+
+function SubscriptionChainSwitch({ subscription, onModeChange }: {
+  subscription: Subscription;
+  onModeChange: (subscription: Subscription, mode: SubscriptionChainMode) => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const mutation = useMutation({
+    mutationFn: (mode: SubscriptionChainMode) => onModeChange(subscription, mode),
+  });
+  const mode = mutation.isPending ? mutation.variables : subscriptionChainMode(subscription);
+
+  return (
+    <fieldset
+      className="segmented-control subscription-chain-switch"
+      aria-label={`${t("链式代理")} · ${subscription.name}`}
+      aria-busy={mutation.isPending}
+      aria-disabled={mutation.isPending}
+      title={`${t(SUBSCRIPTION_CHAIN_HINT)} ${t(SUBSCRIPTION_CHAIN_CHANGE_HINT)}`}
+      onClick={(event) => {
+        event.stopPropagation();
+        if (mutation.isPending) event.preventDefault();
+      }}
+      onKeyDown={(event) => {
+        if (mutation.isPending && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", " "].includes(event.key)) {
+          event.preventDefault();
+        }
+      }}
+    >
+      {SUBSCRIPTION_CHAIN_MODES.map((option) => (
+        <label key={option.value} title={t(option.label)}>
+          <input
+            type="radio"
+            name={`subscription-chain-${subscription.id}`}
+            value={option.value}
+            aria-label={t(option.label)}
+            checked={mode === option.value}
+            onChange={() => {
+              if (!mutation.isPending) mutation.mutate(option.value);
+            }}
+          />
+          <span className="segmented-control-option">{t(option.shortLabel)}</span>
+        </label>
+      ))}
+    </fieldset>
+  );
 }
 
 function subscriptionToEditForm(subscription: Subscription): SubscriptionEditForm {
@@ -100,6 +163,8 @@ function subscriptionToEditForm(subscription: Subscription): SubscriptionEditFor
     enabled: subscription.enabled,
     ephemeral: subscription.ephemeral,
     incremental_alive_nodes: subscription.incremental_alive_nodes,
+    default_routing_disabled: subscription.default_routing_disabled,
+    chain_mode: subscriptionChainMode(subscription),
   };
 }
 
@@ -129,7 +194,7 @@ export function SubscriptionPage() {
   const [enabledFilter, setEnabledFilter] = useState<EnabledFilter>("all");
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(0);
-  const [pageSize, setPageSize] = useState<number>(20);
+  const [pageSize, setPageSize] = useState<number>(() => readPageSize("subscriptions", PAGE_SIZE_OPTIONS, 50));
   const [selectedSubscriptionId, setSelectedSubscriptionId] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [createModalOpen, setCreateModalOpen] = useState(false);
@@ -193,6 +258,8 @@ export function SubscriptionPage() {
       enabled: true,
       ephemeral: false,
       incremental_alive_nodes: false,
+      default_routing_disabled: false,
+      chain_mode: "off",
     },
   });
 
@@ -211,6 +278,8 @@ export function SubscriptionPage() {
       enabled: true,
       ephemeral: false,
       incremental_alive_nodes: false,
+      default_routing_disabled: false,
+      chain_mode: "off",
     },
   });
 
@@ -248,8 +317,22 @@ export function SubscriptionPage() {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["subscriptions"] }),
       queryClient.invalidateQueries({ queryKey: ["nodes"] }),
+      queryClient.invalidateQueries({ queryKey: ["platforms"] }),
+      queryClient.invalidateQueries({ queryKey: ["platform"] }),
     ]);
   };
+
+  const updateSubscriptionCache = useCallback((updated: Subscription) => {
+    queryClient.setQueriesData<PageResponse<Subscription> | Subscription[]>(
+      { queryKey: ["subscriptions"] },
+      (data) => {
+        if (!data) return data;
+        const items = Array.isArray(data) ? data : data.items;
+        const next = items.map((item) => item.id === updated.id ? updated : item);
+        return Array.isArray(data) ? next : { ...data, items: next };
+      },
+    );
+  }, [queryClient]);
 
   const createMutation = useMutation({
     mutationFn: createSubscription,
@@ -266,6 +349,8 @@ export function SubscriptionPage() {
         enabled: true,
         ephemeral: false,
         incremental_alive_nodes: false,
+        default_routing_disabled: false,
+        chain_mode: "off",
       });
       showToast("success", t("订阅 {{name}} 创建成功", { name: created.name }));
     },
@@ -287,6 +372,9 @@ export function SubscriptionPage() {
         enabled: formData.enabled,
         ephemeral: formData.ephemeral,
         incremental_alive_nodes: formData.incremental_alive_nodes,
+        default_routing_disabled: formData.default_routing_disabled,
+        chain_proxy: formData.chain_mode === "landing",
+        chain_relay: formData.chain_mode === "relay",
         ...(formData.source_type === "remote"
           ? { url: formData.url.trim() }
           : { content: formData.content }),
@@ -294,7 +382,8 @@ export function SubscriptionPage() {
       return updateSubscription(selectedSubscription.id, payload);
     },
     onSuccess: async (updated) => {
-      await invalidateSubscriptions();
+      updateSubscriptionCache(updated);
+      await invalidateSubscriptionsAndNodes();
       setSelectedSubscriptionId(updated.id);
       showToast("success", t("订阅 {{name}} 已更新", { name: updated.name }));
     },
@@ -437,6 +526,9 @@ export function SubscriptionPage() {
       enabled: values.enabled,
       ephemeral: values.ephemeral,
       incremental_alive_nodes: values.incremental_alive_nodes,
+      default_routing_disabled: values.default_routing_disabled,
+      chain_proxy: values.chain_mode === "landing",
+      chain_relay: values.chain_mode === "relay",
       ...(values.source_type === "remote"
         ? { url: values.url.trim() }
         : { content: values.content }),
@@ -495,7 +587,26 @@ export function SubscriptionPage() {
     }
   }, [clearEnabledTogglePending, markEnabledTogglePending, toggleSubscriptionEnabledMutateAsync]);
 
+  const handleChainModeChange = useCallback(async (subscription: Subscription, mode: SubscriptionChainMode) => {
+    try {
+      const updated = await updateSubscription(subscription.id, {
+        chain_proxy: mode === "landing",
+        chain_relay: mode === "relay",
+      });
+      updateSubscriptionCache(updated);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["subscriptions"] }),
+        queryClient.invalidateQueries({ queryKey: ["nodes"] }),
+      ]);
+      showToast("success", t("订阅 {{name}} 已更新", { name: updated.name }));
+    } catch (error) {
+      showToast("error", formatApiErrorMessage(error, t));
+      throw error;
+    }
+  }, [queryClient, showToast, t, updateSubscriptionCache]);
+
   const changePageSize = (next: number) => {
+    savePageSize("subscriptions", next);
     setPageSize(next);
     setPage(0);
   };
@@ -545,12 +656,14 @@ export function SubscriptionPage() {
           const s = info.row.original;
           return (
             <div className="subscriptions-status-cell">
-              {s.last_error ? (
+              {!displayedEnabledState(s) ? (
+                <Badge variant="muted">{t("已禁用")}</Badge>
+              ) : s.last_error ? (
                 <Badge variant="danger">{t("错误")}</Badge>
               ) : s.last_checked ? (
                 <Badge variant="success">{t("正常")}</Badge>
               ) : (
-                <Badge variant="muted">{t("未检查")}</Badge>
+                <Badge variant="muted">{t("检查中")}</Badge>
               )}
             </div>
           );
@@ -584,6 +697,13 @@ export function SubscriptionPage() {
             </div>
           );
         },
+      }),
+      col.display({
+        id: "chain_mode",
+        header: t("链式代理"),
+        cell: (info) => (
+          <SubscriptionChainSwitch subscription={info.row.original} onModeChange={handleChainModeChange} />
+        ),
       }),
       col.display({
         id: "actions",
@@ -631,6 +751,7 @@ export function SubscriptionPage() {
       col,
       displayedEnabledState,
       handleDelete,
+      handleChainModeChange,
       handleEnabledChange,
       handleRefresh,
       isDeletePending,
@@ -848,32 +969,15 @@ export function SubscriptionPage() {
                   </div>
 
                   {editSourceType === "remote" ? (
-                    <>
-                      <div className="field-group field-span-2">
-                        <label className="field-label" htmlFor="edit-sub-interval">
-                          {t("更新间隔")}
-                        </label>
-                        <Input
-                          id="edit-sub-interval"
-                          placeholder={t("例如 12h")}
-                          invalid={Boolean(editForm.formState.errors.update_interval)}
-                          {...editForm.register("update_interval")}
-                        />
-                        {editForm.formState.errors.update_interval?.message ? (
-                          <p className="field-error">{t(editForm.formState.errors.update_interval.message)}</p>
-                        ) : null}
-                      </div>
-
-                      <div className="field-group field-span-2">
-                        <label className="field-label" htmlFor="edit-sub-url">
-                          {t("订阅链接")}
-                        </label>
-                        <Input id="edit-sub-url" invalid={Boolean(editForm.formState.errors.url)} {...editForm.register("url")} />
-                        {editForm.formState.errors.url?.message ? (
-                          <p className="field-error">{t(editForm.formState.errors.url.message)}</p>
-                        ) : null}
-                      </div>
-                    </>
+                    <div className="field-group field-span-2">
+                      <label className="field-label" htmlFor="edit-sub-url">
+                        {t("订阅链接")}
+                      </label>
+                      <Input id="edit-sub-url" invalid={Boolean(editForm.formState.errors.url)} {...editForm.register("url")} />
+                      {editForm.formState.errors.url?.message ? (
+                        <p className="field-error">{t(editForm.formState.errors.url.message)}</p>
+                      ) : null}
+                    </div>
                   ) : (
                     <div className="field-group field-span-2">
                       <label className="field-label" htmlFor="edit-sub-content">
@@ -892,10 +996,39 @@ export function SubscriptionPage() {
                     </div>
                   )}
 
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="edit-sub-ephemeral" style={{ visibility: "hidden" }}>
-                      {t("临时订阅")}
-                    </label>
+                  <div className="subscription-options-grid field-span-2">
+                    {editSourceType === "remote" ? (
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="edit-sub-interval">
+                          {t("更新间隔")}
+                        </label>
+                        <Input
+                          id="edit-sub-interval"
+                          placeholder={t("例如 12h")}
+                          invalid={Boolean(editForm.formState.errors.update_interval)}
+                          {...editForm.register("update_interval")}
+                        />
+                        {editForm.formState.errors.update_interval?.message ? (
+                          <p className="field-error">{t(editForm.formState.errors.update_interval.message)}</p>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    <div className={editSourceType === "local" ? "subscription-switch-item field-span-2" : "subscription-switch-item"}>
+                      <label className="subscription-switch-label" htmlFor="edit-sub-incremental-alive-nodes">
+                        <span>{t("存活节点增量模式")}</span>
+                        <span
+                          className="subscription-info-icon"
+                          title={t(SUBSCRIPTION_INCREMENTAL_HINT)}
+                          aria-label={t(SUBSCRIPTION_INCREMENTAL_HINT)}
+                          tabIndex={0}
+                        >
+                          <Info size={13} />
+                        </span>
+                      </label>
+                      <Switch id="edit-sub-incremental-alive-nodes" {...editForm.register("incremental_alive_nodes")} />
+                    </div>
+
                     <div className="subscription-switch-item">
                       <label className="subscription-switch-label" htmlFor="edit-sub-ephemeral">
                         <span>{t("临时订阅")}</span>
@@ -910,42 +1043,63 @@ export function SubscriptionPage() {
                       </label>
                       <Switch id="edit-sub-ephemeral" {...editForm.register("ephemeral")} />
                     </div>
-                  </div>
 
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="edit-sub-incremental-alive-nodes" style={{ visibility: "hidden" }}>
-                      {t("存活节点增量模式")}
-                    </label>
+                    <div className="field-group">
+                      <label className="field-label" htmlFor="edit-sub-ephemeral-evict-delay">
+                        {t("临时节点驱逐延迟")}
+                      </label>
+                      <Input
+                        id="edit-sub-ephemeral-evict-delay"
+                        placeholder={t("例如 72h")}
+                        invalid={Boolean(editForm.formState.errors.ephemeral_node_evict_delay)}
+                        disabled={!editEphemeral}
+                        {...editForm.register("ephemeral_node_evict_delay")}
+                      />
+                      {editForm.formState.errors.ephemeral_node_evict_delay?.message ? (
+                        <p className="field-error">{t(editForm.formState.errors.ephemeral_node_evict_delay.message)}</p>
+                      ) : null}
+                    </div>
+
                     <div className="subscription-switch-item">
-                      <label className="subscription-switch-label" htmlFor="edit-sub-incremental-alive-nodes">
-                        <span>{t("存活节点增量模式")}</span>
+                      <label className="subscription-switch-label" htmlFor="edit-sub-default-routing-disabled">
+                        <span>{t("默认不被平台路由")}</span>
                         <span
                           className="subscription-info-icon"
-                          title={t(SUBSCRIPTION_INCREMENTAL_HINT)}
-                          aria-label={t(SUBSCRIPTION_INCREMENTAL_HINT)}
+                          title={t(SUBSCRIPTION_DEFAULT_ROUTING_HINT)}
+                          aria-label={t(SUBSCRIPTION_DEFAULT_ROUTING_HINT)}
                           tabIndex={0}
                         >
                           <Info size={13} />
                         </span>
                       </label>
-                      <Switch id="edit-sub-incremental-alive-nodes" {...editForm.register("incremental_alive_nodes")} />
+                      <Switch id="edit-sub-default-routing-disabled" {...editForm.register("default_routing_disabled")} />
                     </div>
-                  </div>
 
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="edit-sub-ephemeral-evict-delay">
-                      {t("临时节点驱逐延迟")}
-                    </label>
-                    <Input
-                      id="edit-sub-ephemeral-evict-delay"
-                      placeholder={t("例如 72h")}
-                      invalid={Boolean(editForm.formState.errors.ephemeral_node_evict_delay)}
-                      disabled={!editEphemeral}
-                      {...editForm.register("ephemeral_node_evict_delay")}
-                    />
-                    {editForm.formState.errors.ephemeral_node_evict_delay?.message ? (
-                      <p className="field-error">{t(editForm.formState.errors.ephemeral_node_evict_delay.message)}</p>
-                    ) : null}
+                    <div className="field-group">
+                      <label className="field-label field-label-with-info" htmlFor="edit-sub-chain-mode">
+                        <span>{t("链式代理")}</span>
+                        <span
+                          className="subscription-info-icon"
+                          title={`${t(SUBSCRIPTION_CHAIN_HINT)} ${t(SUBSCRIPTION_CHAIN_CHANGE_HINT)}`}
+                          aria-label={`${t(SUBSCRIPTION_CHAIN_HINT)} ${t(SUBSCRIPTION_CHAIN_CHANGE_HINT)}`}
+                          tabIndex={0}
+                        >
+                          <Info size={13} />
+                        </span>
+                      </label>
+                      <Select
+                        id="edit-sub-chain-mode"
+                        invalid={Boolean(editForm.formState.errors.chain_mode)}
+                        {...editForm.register("chain_mode")}
+                      >
+                        {SUBSCRIPTION_CHAIN_MODES.map((option) => (
+                          <option key={option.value} value={option.value}>{t(option.label)}</option>
+                        ))}
+                      </Select>
+                      {editForm.formState.errors.chain_mode?.message ? (
+                        <p className="field-error">{t(editForm.formState.errors.chain_mode.message)}</p>
+                      ) : null}
+                    </div>
                   </div>
 
                   <div className="platform-config-actions">
@@ -1054,7 +1208,7 @@ export function SubscriptionPage() {
 
               <div className="field-group field-span-2">
                 <label className="field-label">{t("订阅来源")}</label>
-                <div className="platform-detail-tabs" role="tablist" aria-label={t("订阅来源类型")}>
+                <div className="segmented-control platform-detail-tabs" role="tablist" aria-label={t("订阅来源类型")}>
                   {SUBSCRIPTION_SOURCE_TABS.map((tab) => {
                     const selected = createSourceType === tab.key;
                     return (
@@ -1063,7 +1217,7 @@ export function SubscriptionPage() {
                         type="button"
                         role="tab"
                         aria-selected={selected}
-                        className={`platform-detail-tab ${selected ? "platform-detail-tab-active" : ""}`}
+                        className="segmented-control-option platform-detail-tab"
                         title={t(tab.hint)}
                         onClick={() => createForm.setValue("source_type", tab.key, { shouldDirty: true, shouldValidate: true })}
                       >
@@ -1075,36 +1229,19 @@ export function SubscriptionPage() {
               </div>
 
               {createSourceType === "remote" ? (
-                <>
-                  <div className="field-group field-span-2">
-                    <label className="field-label" htmlFor="create-sub-interval">
-                      {t("更新间隔")}
-                    </label>
-                    <Input
-                      id="create-sub-interval"
-                      placeholder={t("例如 12h")}
-                      invalid={Boolean(createForm.formState.errors.update_interval)}
-                      {...createForm.register("update_interval")}
-                    />
-                    {createForm.formState.errors.update_interval?.message ? (
-                      <p className="field-error">{t(createForm.formState.errors.update_interval.message)}</p>
-                    ) : null}
-                  </div>
-
-                  <div className="field-group field-span-2">
-                    <label className="field-label" htmlFor="create-sub-url">
-                      {t("订阅链接")}
-                    </label>
-                    <Input
-                      id="create-sub-url"
-                      invalid={Boolean(createForm.formState.errors.url)}
-                      {...createForm.register("url")}
-                    />
-                    {createForm.formState.errors.url?.message ? (
-                      <p className="field-error">{t(createForm.formState.errors.url.message)}</p>
-                    ) : null}
-                  </div>
-                </>
+                <div className="field-group field-span-2">
+                  <label className="field-label" htmlFor="create-sub-url">
+                    {t("订阅链接")}
+                  </label>
+                  <Input
+                    id="create-sub-url"
+                    invalid={Boolean(createForm.formState.errors.url)}
+                    {...createForm.register("url")}
+                  />
+                  {createForm.formState.errors.url?.message ? (
+                    <p className="field-error">{t(createForm.formState.errors.url.message)}</p>
+                  ) : null}
+                </div>
               ) : (
                 <div className="field-group field-span-2">
                   <label className="field-label" htmlFor="create-sub-content">
@@ -1123,10 +1260,39 @@ export function SubscriptionPage() {
                 </div>
               )}
 
-              <div className="field-group">
-                <label className="field-label" htmlFor="create-sub-ephemeral" style={{ visibility: "hidden" }}>
-                  {t("临时订阅")}
-                </label>
+              <div className="subscription-options-grid field-span-2">
+                {createSourceType === "remote" ? (
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="create-sub-interval">
+                      {t("更新间隔")}
+                    </label>
+                    <Input
+                      id="create-sub-interval"
+                      placeholder={t("例如 12h")}
+                      invalid={Boolean(createForm.formState.errors.update_interval)}
+                      {...createForm.register("update_interval")}
+                    />
+                    {createForm.formState.errors.update_interval?.message ? (
+                      <p className="field-error">{t(createForm.formState.errors.update_interval.message)}</p>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <div className={createSourceType === "local" ? "subscription-switch-item field-span-2" : "subscription-switch-item"}>
+                  <label className="subscription-switch-label" htmlFor="create-sub-incremental-alive-nodes">
+                    <span>{t("存活节点增量模式")}</span>
+                    <span
+                      className="subscription-info-icon"
+                      title={t(SUBSCRIPTION_INCREMENTAL_HINT)}
+                      aria-label={t(SUBSCRIPTION_INCREMENTAL_HINT)}
+                      tabIndex={0}
+                    >
+                      <Info size={13} />
+                    </span>
+                  </label>
+                  <Switch id="create-sub-incremental-alive-nodes" {...createForm.register("incremental_alive_nodes")} />
+                </div>
+
                 <div className="subscription-switch-item">
                   <label className="subscription-switch-label" htmlFor="create-sub-ephemeral">
                     <span>{t("临时订阅")}</span>
@@ -1141,42 +1307,63 @@ export function SubscriptionPage() {
                   </label>
                   <Switch id="create-sub-ephemeral" {...createForm.register("ephemeral")} />
                 </div>
-              </div>
 
-              <div className="field-group">
-                <label className="field-label" htmlFor="create-sub-incremental-alive-nodes" style={{ visibility: "hidden" }}>
-                  {t("存活节点增量模式")}
-                </label>
+                <div className="field-group">
+                  <label className="field-label" htmlFor="create-sub-ephemeral-evict-delay">
+                    {t("临时节点驱逐延迟")}
+                  </label>
+                  <Input
+                    id="create-sub-ephemeral-evict-delay"
+                    placeholder={t("例如 72h")}
+                    invalid={Boolean(createForm.formState.errors.ephemeral_node_evict_delay)}
+                    disabled={!createEphemeral}
+                    {...createForm.register("ephemeral_node_evict_delay")}
+                  />
+                  {createForm.formState.errors.ephemeral_node_evict_delay?.message ? (
+                    <p className="field-error">{t(createForm.formState.errors.ephemeral_node_evict_delay.message)}</p>
+                  ) : null}
+                </div>
+
                 <div className="subscription-switch-item">
-                  <label className="subscription-switch-label" htmlFor="create-sub-incremental-alive-nodes">
-                    <span>{t("存活节点增量模式")}</span>
+                  <label className="subscription-switch-label" htmlFor="create-sub-default-routing-disabled">
+                    <span>{t("默认不被平台路由")}</span>
                     <span
                       className="subscription-info-icon"
-                      title={t(SUBSCRIPTION_INCREMENTAL_HINT)}
-                      aria-label={t(SUBSCRIPTION_INCREMENTAL_HINT)}
+                      title={t(SUBSCRIPTION_DEFAULT_ROUTING_HINT)}
+                      aria-label={t(SUBSCRIPTION_DEFAULT_ROUTING_HINT)}
                       tabIndex={0}
                     >
                       <Info size={13} />
                     </span>
                   </label>
-                  <Switch id="create-sub-incremental-alive-nodes" {...createForm.register("incremental_alive_nodes")} />
+                  <Switch id="create-sub-default-routing-disabled" {...createForm.register("default_routing_disabled")} />
                 </div>
-              </div>
 
-              <div className="field-group">
-                <label className="field-label" htmlFor="create-sub-ephemeral-evict-delay">
-                  {t("临时节点驱逐延迟")}
-                </label>
-                <Input
-                  id="create-sub-ephemeral-evict-delay"
-                  placeholder={t("例如 72h")}
-                  invalid={Boolean(createForm.formState.errors.ephemeral_node_evict_delay)}
-                  disabled={!createEphemeral}
-                  {...createForm.register("ephemeral_node_evict_delay")}
-                />
-                {createForm.formState.errors.ephemeral_node_evict_delay?.message ? (
-                  <p className="field-error">{t(createForm.formState.errors.ephemeral_node_evict_delay.message)}</p>
-                ) : null}
+                <div className="field-group">
+                  <label className="field-label field-label-with-info" htmlFor="create-sub-chain-mode">
+                    <span>{t("链式代理")}</span>
+                    <span
+                      className="subscription-info-icon"
+                      title={t(SUBSCRIPTION_CHAIN_HINT)}
+                      aria-label={t(SUBSCRIPTION_CHAIN_HINT)}
+                      tabIndex={0}
+                    >
+                      <Info size={13} />
+                    </span>
+                  </label>
+                  <Select
+                    id="create-sub-chain-mode"
+                    invalid={Boolean(createForm.formState.errors.chain_mode)}
+                    {...createForm.register("chain_mode")}
+                  >
+                    {SUBSCRIPTION_CHAIN_MODES.map((option) => (
+                      <option key={option.value} value={option.value}>{t(option.label)}</option>
+                    ))}
+                  </Select>
+                  {createForm.formState.errors.chain_mode?.message ? (
+                    <p className="field-error">{t(createForm.formState.errors.chain_mode.message)}</p>
+                  ) : null}
+                </div>
               </div>
 
               <div className="detail-actions" style={{ justifyContent: "flex-end" }}>

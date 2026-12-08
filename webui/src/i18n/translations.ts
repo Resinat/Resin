@@ -231,6 +231,21 @@ Note: Once enabled, requests without authentication information are rejected ins
     "socks5h://user:pass@example.com:1080 (SOCKS5 + remote DNS)",
   "1.2.3.4:8080:user:pass（兼容简写）": "1.2.3.4:8080:user:pass (compat shorthand)",
   "临时订阅": "Temporary Subscription",
+  "链式代理": "Proxy chain",
+  "（经过 <node/>）": "(via <node/>)",
+  "（经过链式代理<info/>）": "(via proxy chain<info/>)",
+  "链式代理已启用，但本次请求未能记录线路节点。部分协议或连接建立失败时可能出现此情况。":
+    "Proxy chaining is enabled, but the relay was not recorded for this request. This can happen with some protocols or when connection setup fails.",
+  "线路": "Relay",
+  "线路：": "Relay: ",
+  "未分配": "Unassigned",
+  "落地": "Exit",
+  "允许作为线路节点": "Allow use as a relay node",
+  "仅通过线路节点落地": "Exit only through relay nodes",
+  "线路节点负责中转，落地节点负责最终出口。节点属于多个订阅时，线路节点设置优先。":
+    "Relay nodes provide transit; exit nodes provide the final outbound connection. Relay settings take priority for nodes shared by multiple subscriptions.",
+  "修改链式代理角色可能中断已有连接。": "Changing the proxy chain role may interrupt existing connections.",
+  "关": "Off",
   "临时节点驱逐延迟": "Temporary Node Eviction Delay",
   "平台列表": "Platform List",
   "平台详情": "Platform Details",
@@ -257,6 +272,8 @@ Note: Once enabled, requests without authentication information are rejected ins
   "出站连接": "Outbound Connections",
   "下载速率": "Download Rate",
   "上传速率": "Upload Rate",
+  "平均": "Avg",
+  "峰值": "Peak",
   "下载流量": "Download Traffic",
   "上传流量": "Upload Traffic",
   "流量累计": "Traffic Total",
@@ -529,7 +546,7 @@ Note: Once enabled, requests without authentication information are rejected ins
   "实时连接数": "Realtime connections",
   "实时入站 / 出站连接": "Realtime inbound / outbound connections",
   "实时吞吐": "Realtime throughput",
-  "实时下载 / 上传速率（bps）": "Realtime download / upload rate (bps)",
+  "实时下载 / 上传速率（B/s）": "Realtime download / upload rate (B/s)",
   "输入 IP 后点击查询。": "Enter an IP and click query.",
   "数据缓存目录": "Data cache directory",
   "数据库保留阈值": "Database retention threshold",
@@ -566,7 +583,7 @@ Note: Once enabled, requests without authentication information are rejected ins
   "永久删除当前平台及其配置，操作不可撤销。":
     "Permanently delete this platform and its config. This action cannot be undone.",
   "正常": "Normal",
-  "未检查": "Not checked",
+  "检查中": "Checking",
   "正则": "Regex",
   "中文": "中文",
   "重新整理当前平台可用节点，不会修改配置。":
@@ -607,6 +624,9 @@ Note: Once enabled, requests without authentication information are rejected ins
     "After disabling a subscription, related nodes will not participate in platform routing, health statistics, or automatic probing.",
   "临时订阅的非健康节点会在一段时间后被自动删除。订阅本身不会被删除。":
     "Unhealthy nodes in temporary subscriptions will be auto-removed after a delay. The subscription itself will not be deleted.",
+  "默认不被平台路由": "Exclude from Platform Routing by Default",
+  "默认不被平台路由，只有平台明确在正则过滤规则匹配到此订阅的节点才接受路由。":
+    "Excluded from platform routing by default. Nodes are eligible only when explicitly matched by the platform’s regex filter rules.",
   "存活节点增量模式": "Incremental Alive Nodes",
   "开启后刷新时保留当前仍存活的旧节点，仅清理失效旧节点，并合并新订阅内容；关闭后仅保留刷新后的订阅内容。":
     "When enabled, refresh keeps existing old nodes that are still alive, removes only stale old nodes, and merges the new subscription content. When disabled, only the refreshed subscription content is kept.",
@@ -740,7 +760,7 @@ Note: Once enabled, requests without authentication information are rejected ins
   "预览订阅 {{name}} 的节点池": "Preview node pool for subscription {{name}}",
   "在节点池搜索 {{tag}}": "Search node pool for {{tag}}",
   "总计": "Total",
-  "总流量": "Total traffic",
+  "窗口内总流量": "Total traffic in window",
   "总请求": "Total requests",
   "最近错误：{{message}}": "Recent error: {{message}}",
   "配置已更新（{{count}} 项变更）": "Config updated ({{count}} changes)",

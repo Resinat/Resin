@@ -13,9 +13,9 @@ import (
 )
 
 // SubLookupFunc resolves a subscription ID + node hash to the subscription's
-// name, enabled status, and the tags for that node in that subscription.
+// name, enabled status, tags, and default routing restriction.
 // Returns ok=false if the subscription does not exist.
-type SubLookupFunc func(subID string, hash Hash) (name string, enabled bool, tags []string, ok bool)
+type SubLookupFunc func(subID string, hash Hash) (name string, enabled bool, tags []string, defaultRoutingDisabled bool, ok bool)
 
 // TagFilter is a compiled set of line-oriented tag regex rules.
 // Any rules are ORed, Must rules are ANDed, and any MustNot match rejects the node.
@@ -44,11 +44,12 @@ type NodeEntry struct {
 	LastError       string
 
 	// Atomic dynamic fields for concurrent hot-path reads.
-	FailureCount     atomic.Int32
-	CircuitOpenSince atomic.Int64               // unix-nano; 0 = not open
-	egressIP         atomic.Pointer[netip.Addr] // nil before first store
-	egressRegion     atomic.Pointer[string]     // lowercase country code from probe trace; nil when unknown
-	LastEgressUpdate atomic.Int64               // unix-nano of last successful egress-IP sample
+	FailureCount      atomic.Int32
+	CircuitOpenSince  atomic.Int64               // unix-nano; 0 = not open
+	CircuitGeneration atomic.Uint64              // advances on each circuit opening; runtime only
+	egressIP          atomic.Pointer[netip.Addr] // nil before first store
+	egressRegion      atomic.Pointer[string]     // lowercase country code from probe trace; nil when unknown
+	LastEgressUpdate  atomic.Int64               // unix-nano of last successful egress-IP sample
 	// Probe-attempt timestamps (unix-nano). These are updated regardless of
 	// probe success/failure, and are used by probe schedulers.
 	LastLatencyProbeAttempt          atomic.Int64
@@ -58,6 +59,9 @@ type NodeEntry struct {
 
 	// Outbound instance for this node.
 	Outbound atomic.Pointer[adapter.Outbound]
+
+	// Routing changes are serialized by the owning pool.
+	routingState atomic.Uint64
 }
 
 // NewNodeEntry creates a NodeEntry with the given static fields.
@@ -70,6 +74,7 @@ func NewNodeEntry(hash Hash, rawOptions json.RawMessage, createdAt time.Time, ma
 		RawOptions: rawOptions,
 		CreatedAt:  createdAt,
 	}
+	e.routingState.Store(nextRoutingVersion.Add(1) << 2)
 	if maxLatencyTableEntries > 0 {
 		e.LatencyTable = NewLatencyTable(maxLatencyTableEntries)
 	}
@@ -125,7 +130,7 @@ func (e *NodeEntry) SubscriptionCount() int {
 // Tags are tested in the format "<subscriptionName>/<tag>".
 // For an empty regex list:
 //   - if subLookup is nil, it matches everything (compatibility fallback);
-//   - otherwise, it matches only when at least one enabled subscription exists.
+//   - otherwise, it requires an enabled subscription allowing default routing.
 func (e *NodeEntry) MatchRegexs(regexes []*regexp.Regexp, subLookup SubLookupFunc) bool {
 	return e.MatchTagFilter(TagFilter{Must: regexes}, subLookup)
 }
@@ -133,6 +138,8 @@ func (e *NodeEntry) MatchRegexs(regexes []*regexp.Regexp, subLookup SubLookupFun
 // MatchTagFilter tests the node's enabled-subscription tags against a compiled filter.
 // Positive rules must be satisfied by one "<subscriptionName>/<tag>" candidate.
 // MustNot rules inspect every candidate and reject the whole node on any match.
+// An enabled subscription must allow default routing, or a non-empty positive
+// rule must explicitly match. Empty and exclusion-only filters do not opt in.
 func (e *NodeEntry) MatchTagFilter(filter TagFilter, subLookup SubLookupFunc) bool {
 	if subLookup == nil {
 		return filter.Empty()
@@ -147,33 +154,36 @@ func (e *NodeEntry) MatchTagFilter(filter TagFilter, subLookup SubLookupFunc) bo
 		return false
 	}
 
-	hasEnabledSubscription := false
+	hasDefaultRoutingSubscription := false
 	hasPositiveRules := len(filter.Any) > 0 || len(filter.Must) > 0
 	matchedPositive := false
+	matchedExplicitPositive := false
 
 	for _, subID := range subs {
-		name, enabled, tags, ok := subLookup(subID, e.Hash)
+		name, enabled, tags, defaultRoutingDisabled, ok := subLookup(subID, e.Hash)
 		if !ok || !enabled {
 			continue
 		}
-		hasEnabledSubscription = true
+		if !defaultRoutingDisabled {
+			hasDefaultRoutingSubscription = true
+		}
 		for _, tag := range tags {
 			candidate := name + "/" + tag
 			if matchesAny(candidate, filter.MustNot) {
 				return false
 			}
-			if !matchedPositive &&
-				matchesAll(candidate, filter.Must) &&
-				(len(filter.Any) == 0 || matchesAny(candidate, filter.Any)) {
-				matchedPositive = true
+			if !matchedPositive || (!hasDefaultRoutingSubscription && !matchedExplicitPositive) {
+				matched, explicit := matchPositiveRules(candidate, filter, !hasDefaultRoutingSubscription)
+				matchedPositive = matchedPositive || matched
+				matchedExplicitPositive = matchedExplicitPositive || explicit
 			}
 		}
 	}
 
 	if !hasPositiveRules {
-		return hasEnabledSubscription
+		return hasDefaultRoutingSubscription
 	}
-	return matchedPositive
+	return matchedPositive && (hasDefaultRoutingSubscription || matchedExplicitPositive)
 }
 
 // HasEnabledSubscription reports whether the node currently has at least one
@@ -192,7 +202,7 @@ func (e *NodeEntry) HasEnabledSubscription(subLookup SubLookupFunc) bool {
 	e.mu.RUnlock()
 
 	for _, subID := range subs {
-		_, enabled, _, ok := subLookup(subID, e.Hash)
+		_, enabled, _, _, ok := subLookup(subID, e.Hash)
 		if ok && enabled {
 			return true
 		}
@@ -207,14 +217,33 @@ func (e *NodeEntry) IsDisabledBySubscriptions(subLookup SubLookupFunc) bool {
 	return !e.HasEnabledSubscription(subLookup)
 }
 
-// matchesAll returns true if s matches every regex in the list.
-func matchesAll(s string, regexes []*regexp.Regexp) bool {
-	for _, re := range regexes {
+// matchPositiveRules preserves the ANY/MUST semantics. When requireExplicit is
+// true, it also checks for a non-blank match; otherwise ANY stops at its first hit.
+func matchPositiveRules(s string, filter TagFilter, requireExplicit bool) (matched, explicit bool) {
+	for _, re := range filter.Must {
 		if !re.MatchString(s) {
-			return false
+			return false, false
+		}
+		if requireExplicit {
+			explicit = explicit || strings.TrimSpace(re.String()) != ""
 		}
 	}
-	return true
+	if len(filter.Any) == 0 {
+		return true, explicit
+	}
+	for _, re := range filter.Any {
+		if re.MatchString(s) {
+			if !requireExplicit {
+				return true, false
+			}
+			matched = true
+			explicit = explicit || strings.TrimSpace(re.String()) != ""
+			if explicit {
+				return true, true
+			}
+		}
+	}
+	return matched, matched && explicit
 }
 
 // matchesAny returns true if s matches at least one regex in the list.
@@ -241,7 +270,17 @@ func (e *NodeEntry) HasLatency() bool {
 
 // HasOutbound returns true if the node has a valid outbound instance.
 func (e *NodeEntry) HasOutbound() bool {
-	return e.Outbound.Load() != nil
+	ptr := e.Outbound.Load()
+	if ptr == nil {
+		return false
+	}
+	if v, ok := (*ptr).(interface{ RoutingVersion() uint64 }); ok && v.RoutingVersion() != e.RoutingVersion() {
+		return false
+	}
+	if ready, ok := (*ptr).(interface{ Ready() bool }); ok {
+		return ready.Ready()
+	}
+	return true
 }
 
 // IsHealthy returns true when the node can be treated as healthy for
