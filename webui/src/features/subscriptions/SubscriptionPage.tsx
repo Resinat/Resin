@@ -18,6 +18,7 @@ import { Textarea } from "../../components/ui/Textarea";
 import { ToastContainer } from "../../components/ui/Toast";
 import { useToast } from "../../hooks/useToast";
 import { useI18n } from "../../i18n";
+import { formatBytes } from "../../lib/bytes";
 import { formatApiErrorMessage } from "../../lib/error-message";
 import { readPageSize, savePageSize } from "../../lib/page-size";
 import { formatDateTime, formatGoDuration, formatRelativeTime } from "../../lib/time";
@@ -29,7 +30,7 @@ import {
   refreshSubscription,
   updateSubscription,
 } from "./api";
-import type { PageResponse, Subscription } from "./types";
+import type { PageResponse, Subscription, SubscriptionUserinfo } from "./types";
 
 type EnabledFilter = "all" | "enabled" | "disabled";
 type SubscriptionSourceType = "remote" | "local";
@@ -104,6 +105,75 @@ function extractHostname(url: string): string {
 
 function subscriptionChainMode(subscription: Subscription): SubscriptionChainMode {
   return subscription.chain_relay ? "relay" : subscription.chain_proxy ? "landing" : "off";
+}
+
+function formatExpiryDate(iso?: string): { text: string; expired: boolean } | null {
+  if (!iso) {
+    return null;
+  }
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) {
+    return null;
+  }
+  const d = new Date(ms);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return {
+    text: `${yyyy}-${mm}-${dd}`,
+    expired: ms < Date.now(),
+  };
+}
+
+function SubscriptionQuotaCell({ userinfo }: { userinfo?: SubscriptionUserinfo }) {
+  const { t } = useI18n();
+  if (!userinfo) {
+    return <span className="muted">-</span>;
+  }
+  const used = Math.max(0, userinfo.upload + userinfo.download);
+  const total = Math.max(0, userinfo.total);
+  const remaining = total > 0 ? Math.max(0, total - used) : 0;
+  const usedPct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
+  const barVariant = usedPct >= 90 ? "danger" : usedPct >= 75 ? "warning" : "normal";
+  const expiry = formatExpiryDate(userinfo.expire);
+
+  const tooltipLines = [
+    total > 0 ? `${t("剩余流量")}：${formatBytes(remaining)} / ${formatBytes(total)}` : null,
+    `${t("已用流量")}：${formatBytes(used)} (↓${formatBytes(userinfo.download)} / ↑${formatBytes(userinfo.upload)})`,
+    expiry ? `${t("到期时间")}：${expiry.text}` : `${t("到期时间")}：${t("长期有效")}`,
+    userinfo.updated_at ? `${t("更新时间")}：${formatDateTime(userinfo.updated_at)}` : null,
+  ].filter(Boolean);
+
+  return (
+    <div className="sub-quota-cell" title={tooltipLines.join("\n")}>
+      {total > 0 ? (
+        <>
+          <div className="sub-quota-top">
+            <span className="sub-quota-rem">
+              {t("剩")} {formatBytes(remaining)}
+            </span>
+            <span className="sub-quota-total">/ {formatBytes(total)}</span>
+          </div>
+          <div className="sub-quota-bar">
+            <div className={`sub-quota-bar-fill ${barVariant}`} style={{ width: `${usedPct.toFixed(1)}%` }} />
+          </div>
+        </>
+      ) : (
+        <div className="sub-quota-top">
+          <span className="sub-quota-rem">
+            {t("已用")} {formatBytes(used)}
+          </span>
+        </div>
+      )}
+      <div className={`sub-quota-exp${expiry?.expired ? " expired" : ""}`}>
+        {expiry
+          ? expiry.expired
+            ? t("已过期 {{date}}", { date: expiry.text })
+            : t("到期 {{date}}", { date: expiry.text })
+          : t("长期有效")}
+      </div>
+    </div>
+  );
 }
 
 function SubscriptionChainSwitch({ subscription, onModeChange }: {
@@ -650,6 +720,11 @@ export function SubscriptionPage() {
         },
       }),
       col.display({
+        id: "quota",
+        header: t("套餐流量"),
+        cell: (info) => <SubscriptionQuotaCell userinfo={info.row.original.userinfo} />,
+      }),
+      col.display({
         id: "status",
         header: t("刷新状态"),
         cell: (info) => {
@@ -916,6 +991,24 @@ export function SubscriptionPage() {
                     <span>{t("上次更新")}</span>
                     <p>{formatDateTime(selectedSubscription.last_updated || "")}</p>
                   </div>
+                  {selectedSubscription.userinfo ? (
+                    <>
+                      <div>
+                        <span>{t("套餐剩余 / 总量")}</span>
+                        <p>
+                          {selectedSubscription.userinfo.total > 0
+                            ? `${formatBytes(Math.max(0, selectedSubscription.userinfo.total - (selectedSubscription.userinfo.upload + selectedSubscription.userinfo.download)))} / ${formatBytes(selectedSubscription.userinfo.total)}`
+                            : `${t("已用")} ${formatBytes(selectedSubscription.userinfo.upload + selectedSubscription.userinfo.download)}`}
+                        </p>
+                      </div>
+                      <div>
+                        <span>{t("套餐到期")}</span>
+                        <p>
+                          {formatExpiryDate(selectedSubscription.userinfo.expire)?.text ?? t("长期有效")}
+                        </p>
+                      </div>
+                    </>
+                  ) : null}
                 </div>
 
                 {selectedSubscription.last_error ? (

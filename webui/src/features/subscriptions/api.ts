@@ -8,15 +8,26 @@ import type {
 
 const basePath = "/api/v1/subscriptions";
 
-type ApiSubscription = Omit<Subscription, "last_checked" | "last_updated" | "last_error"> & {
+type ApiSubscription = Omit<Subscription, "last_checked" | "last_updated" | "last_error" | "userinfo"> & {
   source_type?: "remote" | "local";
   content?: string;
   last_checked?: string | null;
   last_updated?: string | null;
   last_error?: string | null;
+  userinfo?: Subscription["userinfo"] | null;
 };
 
 function normalizeSubscription(raw: ApiSubscription): Subscription {
+  const rawUi = raw.userinfo;
+  const userinfo = rawUi
+    ? {
+        upload: Number.isFinite(Number(rawUi.upload)) ? Number(rawUi.upload) : 0,
+        download: Number.isFinite(Number(rawUi.download)) ? Number(rawUi.download) : 0,
+        total: Number.isFinite(Number(rawUi.total)) ? Number(rawUi.total) : 0,
+        expire: rawUi.expire || undefined,
+        updated_at: rawUi.updated_at || undefined,
+      }
+    : undefined;
   return {
     ...raw,
     source_type: raw.source_type ?? "remote",
@@ -25,6 +36,7 @@ function normalizeSubscription(raw: ApiSubscription): Subscription {
     last_checked: raw.last_checked || "",
     last_updated: raw.last_updated || "",
     last_error: raw.last_error || "",
+    userinfo,
   };
 }
 

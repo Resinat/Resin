@@ -23,9 +23,14 @@ type SubscriptionScheduler struct {
 	downloadCtx    context.Context
 	cancelDownload context.CancelFunc
 
-	// Fetcher fetches subscription data from a URL.
-	// Defaults to downloader.Download; injectable for testing.
+	// Fetcher fetches subscription data from a URL (body only).
+	// Optional; injectable for testing. When nil and FetcherWithHeaders is nil,
+	// the scheduler fetches via Downloader (preserving response headers when supported).
 	Fetcher func(url string) ([]byte, error)
+
+	// FetcherWithHeaders fetches subscription body and HTTP headers from a URL.
+	// Optional; takes precedence over Fetcher when non-nil.
+	FetcherWithHeaders func(url string) (netutil.DownloadResponse, error)
 
 	// For persistence.
 	onSubUpdated func(sub *subscription.Subscription)
@@ -41,9 +46,10 @@ type SubscriptionScheduler struct {
 type SchedulerConfig struct {
 	SubManager   *SubscriptionManager
 	Pool         *GlobalNodePool
-	Downloader   netutil.Downloader               // shared downloader
-	Fetcher      func(url string) ([]byte, error) // optional, defaults to Downloader.Download
-	OnSubUpdated func(sub *subscription.Subscription)
+	Downloader         netutil.Downloader                                 // shared downloader
+	Fetcher            func(url string) ([]byte, error)                   // optional body-only fetcher for tests
+	FetcherWithHeaders func(url string) (netutil.DownloadResponse, error) // optional header-aware fetcher for tests
+	OnSubUpdated       func(sub *subscription.Subscription)
 	// OnSubReenabledNode is fired after false->true enabled transition.
 	OnSubReenabledNode func(hash node.Hash)
 }
@@ -57,14 +63,11 @@ func NewSubscriptionScheduler(cfg SchedulerConfig) *SubscriptionScheduler {
 		downloader:         cfg.Downloader,
 		downloadCtx:        downloadCtx,
 		cancelDownload:     cancelDownload,
+		Fetcher:            cfg.Fetcher,
+		FetcherWithHeaders: cfg.FetcherWithHeaders,
 		onSubUpdated:       cfg.OnSubUpdated,
 		onSubReenabledNode: cfg.OnSubReenabledNode,
 		stopCh:             make(chan struct{}),
-	}
-	if cfg.Fetcher != nil {
-		sched.Fetcher = cfg.Fetcher
-	} else {
-		sched.Fetcher = sched.fetchViaDownloader
 	}
 	return sched
 }
@@ -200,16 +203,30 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 
 	// 1. Fetch/read content (lock-free).
 	var (
-		body []byte
-		err  error
+		body            []byte
+		userinfoHeader  string
+		headersCaptured bool
+		err             error
 	)
 	if attemptSourceType == subscription.SourceTypeLocal {
 		body = []byte(attemptContent)
 	} else {
-		body, err = s.Fetcher(attemptURL)
+		var resp netutil.DownloadResponse
+		resp, headersCaptured, err = s.fetchRemote(attemptURL)
 		if err != nil {
 			s.handleUpdateFailure(sub, attemptStartedNs, attemptSeq, attemptConfigVersion, "fetch", err)
 			return
+		}
+		body = resp.Body
+		if headersCaptured && resp.Headers != nil {
+			userinfoHeader = resp.Headers.Get("Subscription-Userinfo")
+		}
+	}
+
+	var parsedUserinfo *subscription.Userinfo
+	if headersCaptured && userinfoHeader != "" {
+		if ui, ok := subscription.ParseUserinfoHeader(userinfoHeader); ok {
+			parsedUserinfo = ui
 		}
 	}
 
@@ -319,10 +336,19 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 		for _, h := range removed {
 			s.pool.RemoveNodeFromSub(h, sub.ID)
 		}
-		// 5. Update timestamps (inside lock, using current time).
+		// 5. Update timestamps and provider quota metadata (inside lock, using current time).
 		now := time.Now().UnixNano()
 		sub.LastCheckedNs.Store(now)
 		sub.LastUpdatedNs.Store(now)
+		if attemptSourceType == subscription.SourceTypeRemote && headersCaptured {
+			if parsedUserinfo != nil {
+				ui := parsedUserinfo.Clone()
+				ui.UpdatedAtNs = now
+				sub.SetUserinfo(ui)
+			} else {
+				sub.SetUserinfo(nil)
+			}
+		}
 		sub.MarkAppliedAttempt(attemptSeq)
 		sub.SetLastError("")
 		applied = true
@@ -460,6 +486,19 @@ func (s *SubscriptionScheduler) RenameSubscription(sub *subscription.Subscriptio
 	})
 }
 
-func (s *SubscriptionScheduler) fetchViaDownloader(url string) ([]byte, error) {
-	return s.downloader.Download(s.downloadCtx, url)
+func (s *SubscriptionScheduler) fetchRemote(url string) (netutil.DownloadResponse, bool, error) {
+	if s.FetcherWithHeaders != nil {
+		resp, err := s.FetcherWithHeaders(url)
+		return resp, true, err
+	}
+	if s.Fetcher != nil {
+		body, err := s.Fetcher(url)
+		return netutil.DownloadResponse{Body: body}, false, err
+	}
+	if hd, ok := s.downloader.(netutil.HeaderDownloader); ok {
+		resp, err := hd.DownloadWithHeaders(s.downloadCtx, url)
+		return resp, true, err
+	}
+	body, err := s.downloader.Download(s.downloadCtx, url)
+	return netutil.DownloadResponse{Body: body}, false, err
 }

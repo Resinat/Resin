@@ -33,10 +33,22 @@ func (e *NonRetryableError) Unwrap() error {
 	return e.Err
 }
 
+// DownloadResponse holds a downloaded resource body along with HTTP response headers.
+type DownloadResponse struct {
+	Body    []byte
+	Headers http.Header
+}
+
 // Downloader fetches remote resources. Interface allows for proxy-aware
 // implementations in later phases.
 type Downloader interface {
 	Download(ctx context.Context, url string) ([]byte, error)
+}
+
+// HeaderDownloader is an optional extension of Downloader that also returns
+// HTTP response headers (e.g. Subscription-Userinfo).
+type HeaderDownloader interface {
+	DownloadWithHeaders(ctx context.Context, url string) (DownloadResponse, error)
 }
 
 // DirectDownloader downloads via a standard HTTP client (no proxy).
@@ -64,6 +76,15 @@ func NewDirectDownloader(timeoutFn func() time.Duration, userAgentFn func() stri
 
 // Download fetches the URL and returns the response body.
 func (d *DirectDownloader) Download(ctx context.Context, url string) ([]byte, error) {
+	resp, err := d.DownloadWithHeaders(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// DownloadWithHeaders fetches the URL and returns the response body and headers.
+func (d *DirectDownloader) DownloadWithHeaders(ctx context.Context, url string) (DownloadResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -76,7 +97,7 @@ func (d *DirectDownloader) Download(ctx context.Context, url string) ([]byte, er
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, &NonRetryableError{Err: err}
+		return DownloadResponse{}, &NonRetryableError{Err: err}
 	}
 	userAgent := d.currentUserAgent()
 	if userAgent != "" {
@@ -89,19 +110,22 @@ func (d *DirectDownloader) Download(ctx context.Context, url string) ([]byte, er
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("downloader: %w", err)
+		return DownloadResponse{}, fmt.Errorf("downloader: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, &HTTPStatusError{StatusCode: resp.StatusCode, URL: url}
+		return DownloadResponse{}, &HTTPStatusError{StatusCode: resp.StatusCode, URL: url}
 	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("downloader: %w", err)
+		return DownloadResponse{}, fmt.Errorf("downloader: %w", err)
 	}
-	return body, nil
+	return DownloadResponse{
+		Body:    body,
+		Headers: resp.Header.Clone(),
+	}, nil
 }
 
 func (d *DirectDownloader) currentTimeout() time.Duration {
