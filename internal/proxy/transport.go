@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/Resinat/Resin/internal/netutil"
@@ -42,8 +43,33 @@ func normalizeOutboundTransportConfig(cfg OutboundTransportConfig) OutboundTrans
 // A single instance should be shared by forward/reverse proxies so keep-alive pools
 // are reused and can be evicted on node removal.
 type OutboundTransportPool struct {
-	config     OutboundTransportConfig
-	transports *xsync.Map[node.Hash, outboundTransportEntry]
+	config      OutboundTransportConfig
+	transports  *xsync.Map[node.Hash, outboundTransportEntry]
+	subResolver atomic.Pointer[func(node.Hash) string]
+}
+
+// SetSubscriptionResolver sets an optional resolver mapping a node hash to its
+// canonical subscription ID for connection-level subscription traffic accounting.
+func (p *OutboundTransportPool) SetSubscriptionResolver(fn func(node.Hash) string) {
+	if p == nil {
+		return
+	}
+	if fn == nil {
+		p.subResolver.Store(nil)
+		return
+	}
+	p.subResolver.Store(&fn)
+}
+
+func (p *OutboundTransportPool) subscriptionResolver() func(node.Hash) string {
+	if p == nil {
+		return nil
+	}
+	fnPtr := p.subResolver.Load()
+	if fnPtr == nil {
+		return nil
+	}
+	return *fnPtr
 }
 
 type outboundTransportEntry struct {
@@ -90,7 +116,7 @@ func (p *OutboundTransportPool) Get(
 		if loaded {
 			retired = current.transport
 		}
-		return outboundTransportEntry{version: version, transport: p.newReusableOutboundTransport(ob, sink)}, xsync.UpdateOp
+		return outboundTransportEntry{version: version, transport: p.newReusableOutboundTransportForNode(hash, ob, sink)}, xsync.UpdateOp
 	})
 	if retired != nil {
 		retired.CloseIdleConnections()
@@ -129,6 +155,10 @@ func (p *OutboundTransportPool) CloseAll() {
 }
 
 func (p *OutboundTransportPool) newReusableOutboundTransport(ob adapter.Outbound, sink MetricsEventSink) *http.Transport {
+	return p.newReusableOutboundTransportForNode(node.Zero, ob, sink)
+}
+
+func (p *OutboundTransportPool) newReusableOutboundTransportForNode(exitHash node.Hash, ob adapter.Outbound, sink MetricsEventSink) *http.Transport {
 	return &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			conn, err := ob.DialContext(netutil.WithoutHTTPTrace(ctx), network, M.ParseSocksaddr(addr))
@@ -137,7 +167,11 @@ func (p *OutboundTransportPool) newReusableOutboundTransport(ob adapter.Outbound
 			}
 			if sink != nil {
 				sink.OnConnectionLifecycle(ConnectionOutbound, ConnectionOpen)
-				conn = newCountingConn(conn, sink)
+				relayInfo := node.RelayInfoFromConn(conn)
+				attr := TrafficAttribution{
+					SubscriptionIDs: resolveTrafficSubscriptionsFromFn(p.subscriptionResolver(), exitHash, relayInfo.Hash),
+				}
+				conn = newAttributedCountingConn(conn, sink, attr)
 			}
 			return conn, nil
 		},

@@ -27,6 +27,12 @@ type RuntimeStatsProvider interface {
 	CollectNodeEWMAs(platformID string) []float64
 }
 
+// SubscriptionExistenceChecker is an optional extension of RuntimeStatsProvider
+// used by metrics API handlers to validate subscription_id query parameters.
+type SubscriptionExistenceChecker interface {
+	SubscriptionExists(subscriptionID string) bool
+}
+
 // ManagerConfig configures the MetricsManager.
 type ManagerConfig struct {
 	Repo                        *MetricsRepo
@@ -187,12 +193,25 @@ func (m *Manager) Stop() {
 func (m *Manager) OnRequestFinished(ev proxy.RequestFinishedEvent) {
 	latencyMs := ev.DurationNs / 1e6
 	m.collector.RecordRequest(ev.PlatformID, ev.NetOK, latencyMs, ev.IsConnect)
+	// Non-CONNECT HTTP forward/reverse requests share pooled node transports across
+	// platforms, so platform-scoped traffic is attributed per completed request.
+	// Tunnel traffic (SOCKS5 / HTTP CONNECT) is attributed in real time via countingConn.
+	if !ev.IsConnect && ev.PlatformID != "" && (ev.IngressBytes > 0 || ev.EgressBytes > 0) {
+		m.bucket.AddPlatformTraffic(ev.PlatformID, ev.IngressBytes, ev.EgressBytes)
+	}
 }
 
 // OnTrafficDelta records global traffic bytes (implements proxy.MetricsEventSink).
 func (m *Manager) OnTrafficDelta(ingressBytes, egressBytes int64) {
 	m.collector.RecordTraffic(ingressBytes, egressBytes)
 	m.bucket.AddTraffic(ingressBytes, egressBytes)
+}
+
+// OnAttributedTrafficDelta records global traffic bytes along with optional
+// platform and subscription attribution (implements proxy.AttributedMetricsEventSink).
+func (m *Manager) OnAttributedTrafficDelta(ingressBytes, egressBytes int64, attr proxy.TrafficAttribution) {
+	m.collector.RecordTraffic(ingressBytes, egressBytes)
+	m.bucket.AddAttributedTraffic(ingressBytes, egressBytes, attr.PlatformID, attr.SubscriptionIDs)
 }
 
 // OnConnectionLifecycle records connection open/close (implements proxy.MetricsEventSink).

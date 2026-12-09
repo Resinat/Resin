@@ -181,9 +181,10 @@ func TestMetricsHandlers_NonexistentPlatformReturnsNotFound(t *testing.T) {
 	}
 }
 
-func TestMetricsHandlers_HistoryTrafficRejectsPlatformDimension(t *testing.T) {
+func TestMetricsHandlers_HistoryTrafficSupportsPlatformAndSubscriptionDimensions(t *testing.T) {
 	mgr := newTestMetricsManager(t, "existing-platform")
 
+	// Valid platform_id succeeds.
 	req := httptest.NewRequest(
 		http.MethodGet,
 		"/api/v1/metrics/history/traffic?platform_id=existing-platform",
@@ -191,8 +192,29 @@ func TestMetricsHandlers_HistoryTrafficRejectsPlatformDimension(t *testing.T) {
 	)
 	rec := httptest.NewRecorder()
 	HandleHistoryTraffic(mgr).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("platform_id status=%d, body=%s", rec.Code, rec.Body.String())
+	}
 
-	assertInvalidArgumentError(t, rec)
+	// Unknown platform_id returns 404.
+	reqMissing := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/metrics/history/traffic?platform_id=missing-platform",
+		nil,
+	)
+	recMissing := httptest.NewRecorder()
+	HandleHistoryTraffic(mgr).ServeHTTP(recMissing, reqMissing)
+	assertNotFoundError(t, recMissing)
+
+	// Passing both platform_id and subscription_id is rejected with 400.
+	reqBoth := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/metrics/history/traffic?platform_id=existing-platform&subscription_id=sub-1",
+		nil,
+	)
+	recBoth := httptest.NewRecorder()
+	HandleHistoryTraffic(mgr).ServeHTTP(recBoth, reqBoth)
+	assertInvalidArgumentError(t, recBoth)
 }
 
 func TestMetricsHandlers_GlobalEndpointsRejectPlatformDimension(t *testing.T) {
@@ -217,11 +239,6 @@ func TestMetricsHandlers_GlobalEndpointsRejectPlatformDimension(t *testing.T) {
 			name:    "history probes",
 			handler: HandleHistoryProbes(mgr),
 			path:    "/api/v1/metrics/history/probes?platform_id=existing-platform",
-		},
-		{
-			name:    "history traffic",
-			handler: HandleHistoryTraffic(mgr),
-			path:    "/api/v1/metrics/history/traffic?platform_id=existing-platform",
 		},
 		{
 			name:    "history node-pool",

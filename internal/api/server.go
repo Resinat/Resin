@@ -144,6 +144,7 @@ func NewServerWithAddress(
 
 		// History (metrics.db bucket).
 		authed.Handle("GET /api/v1/metrics/history/traffic", HandleHistoryTraffic(metricsManager))
+		authed.Handle("GET /api/v1/metrics/summary/traffic", HandleTrafficSummary(metricsManager))
 		authed.Handle("GET /api/v1/metrics/history/requests", HandleHistoryRequests(metricsManager))
 		authed.Handle("GET /api/v1/metrics/history/access-latency", HandleHistoryAccessLatency(metricsManager))
 		authed.Handle("GET /api/v1/metrics/history/probes", HandleHistoryProbes(metricsManager))

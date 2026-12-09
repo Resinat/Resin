@@ -19,6 +19,26 @@ CREATE TABLE IF NOT EXISTS metric_traffic_bucket (
 	egress_bytes      INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS metric_platform_traffic_bucket (
+	bucket_start_unix INTEGER NOT NULL,
+	platform_id       TEXT NOT NULL,
+	ingress_bytes     INTEGER NOT NULL DEFAULT 0,
+	egress_bytes      INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (bucket_start_unix, platform_id)
+);
+CREATE INDEX IF NOT EXISTS idx_metric_platform_traffic_pid
+	ON metric_platform_traffic_bucket(platform_id, bucket_start_unix);
+
+CREATE TABLE IF NOT EXISTS metric_subscription_traffic_bucket (
+	bucket_start_unix INTEGER NOT NULL,
+	subscription_id   TEXT NOT NULL,
+	ingress_bytes     INTEGER NOT NULL DEFAULT 0,
+	egress_bytes      INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (bucket_start_unix, subscription_id)
+);
+CREATE INDEX IF NOT EXISTS idx_metric_subscription_traffic_sid
+	ON metric_subscription_traffic_bucket(subscription_id, bucket_start_unix);
+
 CREATE TABLE IF NOT EXISTS metric_request_bucket (
 	bucket_start_unix  INTEGER NOT NULL,
 	platform_id        TEXT,
@@ -113,6 +133,32 @@ func (r *MetricsRepo) WriteBucket(data *BucketFlushData) error {
 		data.BucketStartUnix, data.Traffic.IngressBytes, data.Traffic.EgressBytes)
 	if err != nil {
 		return fmt.Errorf("metrics repo upsert global traffic: %w", err)
+	}
+
+	for pid, tr := range data.PlatformTraffic {
+		if pid == "" || (tr.IngressBytes == 0 && tr.EgressBytes == 0) {
+			continue
+		}
+		_, err = tx.Exec(`INSERT INTO metric_platform_traffic_bucket (bucket_start_unix, platform_id, ingress_bytes, egress_bytes)
+			VALUES (?,?,?,?) ON CONFLICT(bucket_start_unix, platform_id)
+			DO UPDATE SET ingress_bytes = excluded.ingress_bytes, egress_bytes = excluded.egress_bytes`,
+			data.BucketStartUnix, pid, tr.IngressBytes, tr.EgressBytes)
+		if err != nil {
+			return fmt.Errorf("metrics repo upsert platform traffic: %w", err)
+		}
+	}
+
+	for sid, tr := range data.SubscriptionTraffic {
+		if sid == "" || (tr.IngressBytes == 0 && tr.EgressBytes == 0) {
+			continue
+		}
+		_, err = tx.Exec(`INSERT INTO metric_subscription_traffic_bucket (bucket_start_unix, subscription_id, ingress_bytes, egress_bytes)
+			VALUES (?,?,?,?) ON CONFLICT(bucket_start_unix, subscription_id)
+			DO UPDATE SET ingress_bytes = excluded.ingress_bytes, egress_bytes = excluded.egress_bytes`,
+			data.BucketStartUnix, sid, tr.IngressBytes, tr.EgressBytes)
+		if err != nil {
+			return fmt.Errorf("metrics repo upsert subscription traffic: %w", err)
+		}
 	}
 
 	// Requests.
@@ -225,6 +271,158 @@ func (r *MetricsRepo) QueryTraffic(from, to int64) ([]TrafficBucketRow, error) {
 		result = append(result, row)
 	}
 	return result, rows.Err()
+}
+
+// QueryPlatformTraffic returns traffic buckets for one platform in a time range.
+func (r *MetricsRepo) QueryPlatformTraffic(from, to int64, platformID string) ([]TrafficBucketRow, error) {
+	rows, err := r.db.Query(`SELECT bucket_start_unix, ingress_bytes, egress_bytes
+		FROM metric_platform_traffic_bucket
+		WHERE platform_id = ? AND bucket_start_unix >= ? AND bucket_start_unix <= ?
+		ORDER BY bucket_start_unix`, platformID, from, to)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []TrafficBucketRow
+	for rows.Next() {
+		var row TrafficBucketRow
+		if err := rows.Scan(&row.BucketStartUnix, &row.IngressBytes, &row.EgressBytes); err != nil {
+			continue
+		}
+		result = append(result, row)
+	}
+	return result, rows.Err()
+}
+
+// QuerySubscriptionTraffic returns traffic buckets for one subscription in a time range.
+func (r *MetricsRepo) QuerySubscriptionTraffic(from, to int64, subscriptionID string) ([]TrafficBucketRow, error) {
+	rows, err := r.db.Query(`SELECT bucket_start_unix, ingress_bytes, egress_bytes
+		FROM metric_subscription_traffic_bucket
+		WHERE subscription_id = ? AND bucket_start_unix >= ? AND bucket_start_unix <= ?
+		ORDER BY bucket_start_unix`, subscriptionID, from, to)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []TrafficBucketRow
+	for rows.Next() {
+		var row TrafficBucketRow
+		if err := rows.Scan(&row.BucketStartUnix, &row.IngressBytes, &row.EgressBytes); err != nil {
+			continue
+		}
+		result = append(result, row)
+	}
+	return result, rows.Err()
+}
+
+// TrafficTotals holds aggregated ingress/egress/total bytes for one scope.
+type TrafficTotals struct {
+	IngressBytes int64 `json:"ingress_bytes"`
+	EgressBytes  int64 `json:"egress_bytes"`
+	TotalBytes   int64 `json:"total_bytes"`
+}
+
+// PlatformTrafficSummary holds aggregated traffic for one platform.
+type PlatformTrafficSummary struct {
+	PlatformID   string `json:"platform_id"`
+	IngressBytes int64  `json:"ingress_bytes"`
+	EgressBytes  int64  `json:"egress_bytes"`
+	TotalBytes   int64  `json:"total_bytes"`
+}
+
+// SubscriptionTrafficSummary holds aggregated traffic for one subscription.
+type SubscriptionTrafficSummary struct {
+	SubscriptionID string `json:"subscription_id"`
+	IngressBytes   int64  `json:"ingress_bytes"`
+	EgressBytes    int64  `json:"egress_bytes"`
+	TotalBytes     int64  `json:"total_bytes"`
+}
+
+// TrafficSummary holds aggregated traffic across global, platform, and subscription dimensions.
+type TrafficSummary struct {
+	Global        TrafficTotals                `json:"global"`
+	Platforms     []PlatformTrafficSummary     `json:"platforms"`
+	Subscriptions []SubscriptionTrafficSummary `json:"subscriptions"`
+}
+
+func buildTrafficRangeWhere(from, to *int64) (string, []interface{}) {
+	switch {
+	case from != nil && to != nil:
+		return " WHERE bucket_start_unix >= ? AND bucket_start_unix <= ?", []interface{}{*from, *to}
+	case from != nil:
+		return " WHERE bucket_start_unix >= ?", []interface{}{*from}
+	case to != nil:
+		return " WHERE bucket_start_unix <= ?", []interface{}{*to}
+	default:
+		return "", nil
+	}
+}
+
+// QueryTrafficSummary returns summed traffic totals across global, platform,
+// and subscription tables for the optional [from, to] bucket range.
+func (r *MetricsRepo) QueryTrafficSummary(from, to *int64) (TrafficSummary, error) {
+	where, args := buildTrafficRangeWhere(from, to)
+	summary := TrafficSummary{
+		Platforms:     []PlatformTrafficSummary{},
+		Subscriptions: []SubscriptionTrafficSummary{},
+	}
+
+	var gIn, gOut int64
+	if err := r.db.QueryRow(
+		"SELECT COALESCE(SUM(ingress_bytes), 0), COALESCE(SUM(egress_bytes), 0) FROM metric_traffic_bucket"+where,
+		args...,
+	).Scan(&gIn, &gOut); err != nil {
+		return summary, err
+	}
+	summary.Global = TrafficTotals{
+		IngressBytes: gIn,
+		EgressBytes:  gOut,
+		TotalBytes:   gIn + gOut,
+	}
+
+	pRows, err := r.db.Query(
+		"SELECT platform_id, COALESCE(SUM(ingress_bytes), 0), COALESCE(SUM(egress_bytes), 0) FROM metric_platform_traffic_bucket"+where+" GROUP BY platform_id",
+		args...,
+	)
+	if err != nil {
+		return summary, err
+	}
+	defer pRows.Close()
+	for pRows.Next() {
+		var item PlatformTrafficSummary
+		if err := pRows.Scan(&item.PlatformID, &item.IngressBytes, &item.EgressBytes); err != nil {
+			continue
+		}
+		item.TotalBytes = item.IngressBytes + item.EgressBytes
+		summary.Platforms = append(summary.Platforms, item)
+	}
+	if err := pRows.Err(); err != nil {
+		return summary, err
+	}
+
+	sRows, err := r.db.Query(
+		"SELECT subscription_id, COALESCE(SUM(ingress_bytes), 0), COALESCE(SUM(egress_bytes), 0) FROM metric_subscription_traffic_bucket"+where+" GROUP BY subscription_id",
+		args...,
+	)
+	if err != nil {
+		return summary, err
+	}
+	defer sRows.Close()
+	for sRows.Next() {
+		var item SubscriptionTrafficSummary
+		if err := sRows.Scan(&item.SubscriptionID, &item.IngressBytes, &item.EgressBytes); err != nil {
+			continue
+		}
+		item.TotalBytes = item.IngressBytes + item.EgressBytes
+		summary.Subscriptions = append(summary.Subscriptions, item)
+	}
+	if err := sRows.Err(); err != nil {
+		return summary, err
+	}
+
+	return summary, nil
 }
 
 // RequestBucketRow holds a single request bucket result.
