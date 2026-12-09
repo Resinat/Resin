@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Gauge, Layers, Server, Shield, Waves } from "lucide-react";
 import { useEffect, useId, useMemo, useState, type ComponentProps } from "react";
+import { Link } from "react-router-dom";
 import { Area, Bar, BarChart, CartesianGrid, ComposedChart, Curve, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Badge } from "../../components/ui/Badge";
 import { Card } from "../../components/ui/Card";
@@ -8,14 +9,18 @@ import { Select } from "../../components/ui/Select";
 import { useI18n } from "../../i18n";
 import { getCurrentLocale, isEnglishLocale } from "../../i18n/locale";
 import { formatApiErrorMessage } from "../../lib/error-message";
+import { listPlatforms } from "../platforms/api";
+import { listSubscriptions } from "../subscriptions/api";
 import {
   type DashboardGlobalHistoryData,
   type DashboardGlobalRealtimeData,
   getDashboardGlobalHistoryData,
   getDashboardGlobalRealtimeData,
   getDashboardGlobalSnapshotData,
+  getTrafficSummary,
+  TRAFFIC_SUMMARY_RANGE_OPTIONS,
 } from "./api";
-import type { DashboardGlobalData, LatencyBucket, TimeWindow } from "./types";
+import type { DashboardGlobalData, LatencyBucket, TimeWindow, TrafficSummaryRangeKey } from "./types";
 import { aggregateTrendInput, getThroughputAxisMax, getTrendBucketWidth, type TrendPoint } from "./trend-aggregation";
 
 type RangeKey = "15m" | "1h" | "6h" | "24h";
@@ -708,7 +713,45 @@ function historyRefreshMsFromBuckets(bucketSeconds: Array<number | undefined>): 
 export function DashboardPage() {
   const { t } = useI18n();
   const [rangeKey, setRangeKey] = useState<RangeKey>("6h");
+  const [trafficSummaryRange, setTrafficSummaryRange] = useState<TrafficSummaryRangeKey>("24h");
   const queryClient = useQueryClient();
+
+  const trafficSummaryQuery = useQuery({
+    queryKey: ["metrics-traffic-summary", trafficSummaryRange],
+    queryFn: () => getTrafficSummary(trafficSummaryRange),
+    refetchInterval: 30_000,
+    placeholderData: (prev) => prev,
+  });
+
+  const platformDirectoryQuery = useQuery({
+    queryKey: ["dashboard-platform-names"],
+    queryFn: () => listPlatforms({ limit: 500, offset: 0 }),
+    staleTime: 60_000,
+    refetchInterval: 120_000,
+  });
+
+  const subscriptionDirectoryQuery = useQuery({
+    queryKey: ["dashboard-subscription-names"],
+    queryFn: () => listSubscriptions({ limit: 500, offset: 0 }),
+    staleTime: 60_000,
+    refetchInterval: 120_000,
+  });
+
+  const platformNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of platformDirectoryQuery.data?.items ?? []) {
+      map.set(item.id, item.name);
+    }
+    return map;
+  }, [platformDirectoryQuery.data]);
+
+  const subscriptionNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of subscriptionDirectoryQuery.data?.items ?? []) {
+      map.set(item.id, item.name);
+    }
+    return map;
+  }, [subscriptionDirectoryQuery.data]);
 
   const globalRealtimeQuery = useQuery({
     queryKey: ["dashboard-global-realtime", rangeKey],
@@ -1141,6 +1184,128 @@ export function DashboardPage() {
               },
             ]}
           />
+        </Card>
+
+        <Card className="dashboard-panel span-3">
+          <div className="traffic-summary-header">
+            <div className="dashboard-panel-header">
+              <h3>{t("代理流量分布")}</h3>
+              <p>{t("按订阅与平台统计经由 Resin 消耗的流量（下载 / 上传）")}</p>
+            </div>
+            <div className="traffic-summary-controls">
+              <div className="traffic-summary-totals">
+                <span>
+                  {t("总流量")} <b>{formatBytes(trafficSummaryQuery.data?.global.total_bytes ?? 0)}</b>
+                </span>
+                <span className="traffic-summary-dir">
+                  ↓ {formatBytes(trafficSummaryQuery.data?.global.ingress_bytes ?? 0)} · ↑{" "}
+                  {formatBytes(trafficSummaryQuery.data?.global.egress_bytes ?? 0)}
+                </span>
+              </div>
+              <Select
+                aria-label={t("流量统计周期")}
+                value={trafficSummaryRange}
+                onChange={(event) => setTrafficSummaryRange(event.target.value as TrafficSummaryRangeKey)}
+              >
+                {TRAFFIC_SUMMARY_RANGE_OPTIONS.map((item) => (
+                  <option key={item.key} value={item.key}>
+                    {t(item.label)}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </div>
+
+          <div className="traffic-breakdown-grid">
+            <div className="traffic-breakdown-col">
+              <div className="traffic-breakdown-col-head">
+                <h4>{t("按订阅分布")}</h4>
+                <Link to="/subscriptions" className="traffic-breakdown-link">
+                  {t("查看订阅")}
+                </Link>
+              </div>
+              {(() => {
+                const rows = trafficSummaryQuery.data?.subscriptions ?? [];
+                const maxBytes = rows[0]?.total_bytes ?? 0;
+                if (!rows.length) {
+                  return <p className="traffic-breakdown-empty">{t("当前周期暂无订阅流量记录")}</p>;
+                }
+                return (
+                  <div className="traffic-breakdown-list">
+                    {rows.map((item) => {
+                      const label = subscriptionNameMap.get(item.subscription_id) ?? item.subscription_id;
+                      const pct = maxBytes > 0 ? Math.max(2, Math.round((item.total_bytes / maxBytes) * 100)) : 0;
+                      return (
+                        <div key={item.subscription_id} className="traffic-breakdown-row">
+                          <div className="traffic-breakdown-row-top">
+                            <span className="traffic-breakdown-name" title={label}>
+                              {label}
+                            </span>
+                            <span className="traffic-breakdown-val">
+                              <b>{formatBytes(item.total_bytes)}</b>
+                              <small>
+                                ↓{formatBytes(item.ingress_bytes)} · ↑{formatBytes(item.egress_bytes)}
+                              </small>
+                            </span>
+                          </div>
+                          <div className="traffic-bar-track">
+                            <div className="traffic-bar-fill sub" style={{ width: `${pct}%` }} />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+              <p className="traffic-breakdown-note">{t("注：链式代理流量会同时计入线路订阅与落地订阅。")}</p>
+            </div>
+
+            <div className="traffic-breakdown-col">
+              <div className="traffic-breakdown-col-head">
+                <h4>{t("按平台分布")}</h4>
+                <Link to="/platforms" className="traffic-breakdown-link">
+                  {t("查看平台")}
+                </Link>
+              </div>
+              {(() => {
+                const rows = trafficSummaryQuery.data?.platforms ?? [];
+                const maxBytes = rows[0]?.total_bytes ?? 0;
+                if (!rows.length) {
+                  return <p className="traffic-breakdown-empty">{t("当前周期暂无平台流量记录")}</p>;
+                }
+                return (
+                  <div className="traffic-breakdown-list">
+                    {rows.map((item) => {
+                      const label = platformNameMap.get(item.platform_id) ?? item.platform_id;
+                      const pct = maxBytes > 0 ? Math.max(2, Math.round((item.total_bytes / maxBytes) * 100)) : 0;
+                      return (
+                        <div key={item.platform_id} className="traffic-breakdown-row">
+                          <div className="traffic-breakdown-row-top">
+                            <Link
+                              to={`/platforms/${encodeURIComponent(item.platform_id)}?tab=monitor`}
+                              className="traffic-breakdown-name traffic-breakdown-name-link"
+                              title={label}
+                            >
+                              {label}
+                            </Link>
+                            <span className="traffic-breakdown-val">
+                              <b>{formatBytes(item.total_bytes)}</b>
+                              <small>
+                                ↓{formatBytes(item.ingress_bytes)} · ↑{formatBytes(item.egress_bytes)}
+                              </small>
+                            </span>
+                          </div>
+                          <div className="traffic-bar-track">
+                            <div className="traffic-bar-fill plat" style={{ width: `${pct}%` }} />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
         </Card>
 
       </div>

@@ -65,6 +65,9 @@ func NewReverseProxy(cfg ReverseProxyConfig) *ReverseProxy {
 	if transportPool == nil {
 		transportPool = NewOutboundTransportPool(transportCfg)
 	}
+	if resolver, ok := cfg.Pool.(nodeSubscriptionResolver); ok && resolver != nil && transportPool.subscriptionResolver() == nil {
+		transportPool.SetSubscriptionResolver(resolver.ResolveNodePrimarySubscriptionID)
+	}
 	return &ReverseProxy{
 		token:           cfg.ProxyToken,
 		router:          cfg.Router,

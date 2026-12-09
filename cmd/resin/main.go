@@ -558,8 +558,16 @@ func buildAccountMatcher(engine *state.StateEngine) *proxy.AccountMatcherRuntime
 // GlobalNodePool + Router.
 type runtimeStatsAdapter struct {
 	pool        *topology.GlobalNodePool
+	subMgr      *topology.SubscriptionManager
 	router      *routing.Router
 	authorities func() []string
+}
+
+func (a *runtimeStatsAdapter) SubscriptionExists(subscriptionID string) bool {
+	if a == nil || a.subMgr == nil || subscriptionID == "" {
+		return false
+	}
+	return a.subMgr.Lookup(subscriptionID) != nil
 }
 
 func (a *runtimeStatsAdapter) TotalNodes() int { return a.pool.Size() }
