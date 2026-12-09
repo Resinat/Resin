@@ -15,32 +15,53 @@ type RetryDownloader struct {
 	// If <= 0, it falls back to DirectDownloader's dynamic timeout when available,
 	// otherwise 30s.
 	ProxyAttemptTimeout time.Duration
-	NodePicker          func(target string) (node.Hash, error)
-	ProxyFetch          func(ctx context.Context, hash node.Hash, url string) ([]byte, error)
+	NodePicker            func(target string) (node.Hash, error)
+	ProxyFetch            func(ctx context.Context, hash node.Hash, url string) ([]byte, error)
+	ProxyFetchWithHeaders func(ctx context.Context, hash node.Hash, url string) (DownloadResponse, error)
 }
 
 // Download attempts direct download first, then falls back to proxy retries.
 func (r *RetryDownloader) Download(ctx context.Context, url string) ([]byte, error) {
+	resp, err := r.DownloadWithHeaders(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// DownloadWithHeaders attempts direct download first, then falls back to proxy retries,
+// preserving HTTP response headers when available.
+func (r *RetryDownloader) DownloadWithHeaders(ctx context.Context, url string) (DownloadResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	body, err := r.Direct.Download(ctx, url)
+	var (
+		resp DownloadResponse
+		err  error
+	)
+	if hd, ok := r.Direct.(HeaderDownloader); ok {
+		resp, err = hd.DownloadWithHeaders(ctx, url)
+	} else {
+		var body []byte
+		body, err = r.Direct.Download(ctx, url)
+		resp = DownloadResponse{Body: body}
+	}
 	if err == nil {
-		return body, nil
+		return resp, nil
 	}
 
 	if !shouldRetryViaProxy(err) {
-		return nil, err
+		return DownloadResponse{}, err
 	}
 
-	if r.NodePicker == nil || r.ProxyFetch == nil {
-		return nil, err
+	if r.NodePicker == nil || (r.ProxyFetch == nil && r.ProxyFetchWithHeaders == nil) {
+		return DownloadResponse{}, err
 	}
 
 	// Respect caller cancellation/deadline: don't extend lifecycle beyond caller ctx.
 	if ctx.Err() != nil {
-		return nil, err
+		return DownloadResponse{}, err
 	}
 
 	attemptTimeout := r.proxyAttemptTimeout()
@@ -48,7 +69,7 @@ func (r *RetryDownloader) Download(ctx context.Context, url string) ([]byte, err
 	// Retry 2 times with random proxy nodes.
 	for i := 0; i < 2; i++ {
 		if ctx.Err() != nil {
-			return nil, err
+			return DownloadResponse{}, err
 		}
 
 		hash, pickErr := r.NodePicker(url)
@@ -61,14 +82,24 @@ func (r *RetryDownloader) Download(ctx context.Context, url string) ([]byte, err
 		if attemptTimeout > 0 {
 			attemptCtx, cancel = context.WithTimeout(ctx, attemptTimeout)
 		}
-		body, fetchErr := r.ProxyFetch(attemptCtx, hash, url)
+		var (
+			proxyResp DownloadResponse
+			fetchErr  error
+		)
+		if r.ProxyFetchWithHeaders != nil {
+			proxyResp, fetchErr = r.ProxyFetchWithHeaders(attemptCtx, hash, url)
+		} else {
+			var body []byte
+			body, fetchErr = r.ProxyFetch(attemptCtx, hash, url)
+			proxyResp = DownloadResponse{Body: body}
+		}
 		cancel()
 		if fetchErr == nil {
-			return body, nil
+			return proxyResp, nil
 		}
 	}
 
-	return nil, err
+	return DownloadResponse{}, err
 }
 
 func shouldRetryViaProxy(err error) bool {

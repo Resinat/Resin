@@ -41,6 +41,7 @@ type OutboundHTTPOptions struct {
 // OutboundHTTPResult retains the actual connection's relay on success and failure.
 type OutboundHTTPResult struct {
 	Body    []byte
+	Headers http.Header
 	Latency time.Duration
 	Relay   node.RelayInfo
 }
@@ -133,6 +134,7 @@ func HTTPGetViaOutbound(
 	}
 
 	result.Body = body
+	result.Headers = resp.Header.Clone()
 	return result, nil
 }
 

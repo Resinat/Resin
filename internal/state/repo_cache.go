@@ -290,6 +290,53 @@ func (r *CacheRepo) LoadAllSubscriptionNodes() ([]model.SubscriptionNode, error)
 	return result, rows.Err()
 }
 
+// --- subscription_userinfo ---
+
+// BulkUpsertSubscriptionUserinfo batch-inserts or updates cached subscription userinfo rows.
+func (r *CacheRepo) BulkUpsertSubscriptionUserinfo(items []model.SubscriptionUserinfo) error {
+	return bulkExecRows(
+		r,
+		upsertSubscriptionUserinfoSQL,
+		items,
+		func(stmt *sql.Stmt, u model.SubscriptionUserinfo) error {
+			_, err := stmt.Exec(u.SubscriptionID, u.Upload, u.Download, u.Total, u.Expire, u.UpdatedAtNs)
+			return err
+		},
+	)
+}
+
+// BulkDeleteSubscriptionUserinfo batch-deletes cached subscription userinfo rows by subscription ID.
+func (r *CacheRepo) BulkDeleteSubscriptionUserinfo(subIDs []string) error {
+	return bulkExecRows(
+		r,
+		deleteSubscriptionUserinfoSQL,
+		subIDs,
+		func(stmt *sql.Stmt, subID string) error {
+			_, err := stmt.Exec(subID)
+			return err
+		},
+	)
+}
+
+// LoadAllSubscriptionUserinfo reads all cached subscription userinfo records.
+func (r *CacheRepo) LoadAllSubscriptionUserinfo() ([]model.SubscriptionUserinfo, error) {
+	rows, err := r.db.Query(`SELECT subscription_id, upload, download, total, expire, updated_at_ns FROM subscription_userinfo`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []model.SubscriptionUserinfo
+	for rows.Next() {
+		var u model.SubscriptionUserinfo
+		if err := rows.Scan(&u.SubscriptionID, &u.Upload, &u.Download, &u.Total, &u.Expire, &u.UpdatedAtNs); err != nil {
+			return nil, err
+		}
+		result = append(result, u)
+	}
+	return result, rows.Err()
+}
+
 // --- internal helpers ---
 
 // bulkExecTx runs a prepared statement within an existing transaction for n rows.
@@ -344,16 +391,18 @@ func bulkExecRows[T any](
 
 // FlushOps holds all upsert/delete slices for a single-transaction cache flush.
 type FlushOps struct {
-	UpsertNodesStatic       []model.NodeStatic
-	DeleteNodesStatic       []string
-	UpsertSubscriptionNodes []model.SubscriptionNode
-	DeleteSubscriptionNodes []model.SubscriptionNodeKey
-	UpsertNodesDynamic      []model.NodeDynamic
-	DeleteNodesDynamic      []string
-	UpsertNodeLatency       []model.NodeLatency
-	DeleteNodeLatency       []model.NodeLatencyKey
-	UpsertLeases            []model.Lease
-	DeleteLeases            []model.LeaseKey
+	UpsertNodesStatic          []model.NodeStatic
+	DeleteNodesStatic          []string
+	UpsertSubscriptionNodes    []model.SubscriptionNode
+	DeleteSubscriptionNodes    []model.SubscriptionNodeKey
+	UpsertSubscriptionUserinfo []model.SubscriptionUserinfo
+	DeleteSubscriptionUserinfo []string
+	UpsertNodesDynamic         []model.NodeDynamic
+	DeleteNodesDynamic         []string
+	UpsertNodeLatency          []model.NodeLatency
+	DeleteNodeLatency          []model.NodeLatencyKey
+	UpsertLeases               []model.Lease
+	DeleteLeases               []model.LeaseKey
 }
 
 // FlushTx executes all upserts and deletes in a single transaction.
@@ -414,7 +463,16 @@ func (r *CacheRepo) FlushTx(ops FlushOps) error {
 			_, err := s.Exec(l.PlatformID, l.Account, l.NodeHash, l.EgressIP, l.CreatedAtNs, l.ExpiryNs, l.LastAccessedNs)
 			return err
 		}},
+		{"upsert_subscription_userinfo", upsertSubscriptionUserinfoSQL, len(ops.UpsertSubscriptionUserinfo), func(s *sql.Stmt, i int) error {
+			u := ops.UpsertSubscriptionUserinfo[i]
+			_, err := s.Exec(u.SubscriptionID, u.Upload, u.Download, u.Total, u.Expire, u.UpdatedAtNs)
+			return err
+		}},
 		// Deletes in reverse dependency order.
+		{"delete_subscription_userinfo", deleteSubscriptionUserinfoSQL, len(ops.DeleteSubscriptionUserinfo), func(s *sql.Stmt, i int) error {
+			_, err := s.Exec(ops.DeleteSubscriptionUserinfo[i])
+			return err
+		}},
 		{"delete_leases", deleteLeasesSQL, len(ops.DeleteLeases), func(s *sql.Stmt, i int) error {
 			_, err := s.Exec(ops.DeleteLeases[i].PlatformID, ops.DeleteLeases[i].Account)
 			return err
@@ -492,9 +550,19 @@ const (
 			tags_json = excluded.tags_json,
 			evicted = excluded.evicted`
 
-	deleteNodesStaticSQL       = "DELETE FROM nodes_static WHERE hash = ?"
-	deleteNodesDynamicSQL      = "DELETE FROM nodes_dynamic WHERE hash = ?"
-	deleteNodeLatencySQL       = "DELETE FROM node_latency WHERE node_hash = ? AND domain = ?"
-	deleteLeasesSQL            = "DELETE FROM leases WHERE platform_id = ? AND account = ?"
-	deleteSubscriptionNodesSQL = "DELETE FROM subscription_nodes WHERE subscription_id = ? AND node_hash = ?"
+	upsertSubscriptionUserinfoSQL = `INSERT INTO subscription_userinfo (subscription_id, upload, download, total, expire, updated_at_ns)
+		 VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(subscription_id) DO UPDATE SET
+			upload        = excluded.upload,
+			download      = excluded.download,
+			total         = excluded.total,
+			expire        = excluded.expire,
+			updated_at_ns = excluded.updated_at_ns`
+
+	deleteNodesStaticSQL          = "DELETE FROM nodes_static WHERE hash = ?"
+	deleteNodesDynamicSQL         = "DELETE FROM nodes_dynamic WHERE hash = ?"
+	deleteNodeLatencySQL          = "DELETE FROM node_latency WHERE node_hash = ? AND domain = ?"
+	deleteLeasesSQL               = "DELETE FROM leases WHERE platform_id = ? AND account = ?"
+	deleteSubscriptionNodesSQL    = "DELETE FROM subscription_nodes WHERE subscription_id = ? AND node_hash = ?"
+	deleteSubscriptionUserinfoSQL = "DELETE FROM subscription_userinfo WHERE subscription_id = ?"
 )

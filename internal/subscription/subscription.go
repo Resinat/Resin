@@ -137,11 +137,12 @@ type Subscription struct {
 	CreatedAtNs int64
 	UpdatedAtNs int64
 
-	// Runtime-only fields (NOT persisted). Atomic for lock-free reads
+	// Runtime-only fields (NOT persisted in state.db). Atomic for lock-free reads
 	// from the scheduler's due-check loop.
 	LastCheckedNs atomic.Int64
 	LastUpdatedNs atomic.Int64
 	LastError     atomic.Pointer[string]
+	userinfo      atomic.Pointer[Userinfo]
 
 	// Scheduler sequencing for stale-attempt guards.
 	attemptSeq     atomic.Int64
@@ -181,6 +182,17 @@ func (s *Subscription) SetLastError(err string) { s.LastError.Store(&err) }
 
 // GetLastError atomically loads the last error string.
 func (s *Subscription) GetLastError() string { return *s.LastError.Load() }
+
+// Userinfo returns a defensive copy of the subscription's provider-reported
+// quota metadata, or nil if unavailable.
+func (s *Subscription) Userinfo() *Userinfo {
+	return s.userinfo.Load().Clone()
+}
+
+// SetUserinfo atomically replaces the subscription's provider-reported quota metadata.
+func (s *Subscription) SetUserinfo(ui *Userinfo) {
+	s.userinfo.Store(ui.Clone())
+}
 
 // NextAttemptSeq returns a strictly increasing sequence for refresh attempts.
 func (s *Subscription) NextAttemptSeq() int64 { return s.attemptSeq.Add(1) }

@@ -232,6 +232,16 @@ func (a *resinApp) wireRetryDownloader(retryDL *netutil.RetryDownloader) {
 		body, _, err := a.topoRuntime.outboundMgr.FetchWithUserAgent(ctx, hash, url, currentDownloadUserAgent())
 		return body, err
 	}
+	retryDL.ProxyFetchWithHeaders = func(ctx context.Context, hash node.Hash, url string) (netutil.DownloadResponse, error) {
+		res, err := a.topoRuntime.outboundMgr.FetchResponseWithUserAgent(ctx, hash, url, currentDownloadUserAgent())
+		if err != nil {
+			return netutil.DownloadResponse{}, err
+		}
+		return netutil.DownloadResponse{
+			Body:    res.Body,
+			Headers: res.Headers,
+		}, nil
+	}
 	log.Println("RetryDownloader wiring complete")
 }
 

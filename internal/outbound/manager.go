@@ -217,17 +217,28 @@ func (m *OutboundManager) FetchWithUserAgent(
 	url string,
 	userAgent string,
 ) ([]byte, time.Duration, error) {
+	result, err := m.FetchResponseWithUserAgent(ctx, hash, url, userAgent)
+	return result.Body, result.Latency, err
+}
+
+// FetchResponseWithUserAgent executes HTTP request using the node's outbound
+// and returns the full outbound HTTP result including response headers.
+func (m *OutboundManager) FetchResponseWithUserAgent(
+	ctx context.Context,
+	hash node.Hash,
+	url string,
+	userAgent string,
+) (netutil.OutboundHTTPResult, error) {
 	entry, ok := m.pool.GetEntry(hash)
 	if !ok {
-		return nil, 0, errors.New("node not found")
+		return netutil.OutboundHTTPResult{}, errors.New("node not found")
 	}
 	outboundPtr := entry.Outbound.Load() // *adapter.Outbound
 	if outboundPtr == nil {
-		return nil, 0, ErrOutboundNotReady
+		return netutil.OutboundHTTPResult{}, ErrOutboundNotReady
 	}
-	result, err := netutil.HTTPGetViaOutbound(ctx, *outboundPtr, url, netutil.OutboundHTTPOptions{
+	return netutil.HTTPGetViaOutbound(ctx, *outboundPtr, url, netutil.OutboundHTTPOptions{
 		RequireStatusOK: true,
 		UserAgent:       userAgent,
 	})
-	return result.Body, result.Latency, err
 }

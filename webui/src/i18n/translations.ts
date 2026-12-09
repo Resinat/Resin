@@ -763,6 +763,18 @@ Note: Once enabled, requests without authentication information are rejected ins
   "总请求": "Total requests",
   "最近错误：{{message}}": "Recent error: {{message}}",
   "配置已更新（{{count}} 项变更）": "Config updated ({{count}} changes)",
+  "套餐流量": "Plan Quota",
+  "剩余流量": "Remaining",
+  "已用流量": "Used",
+  "到期时间": "Expires",
+  "更新时间": "Updated",
+  "长期有效": "Never expires",
+  "剩": "Left",
+  "已用": "Used",
+  "到期 {{date}}": "Exp {{date}}",
+  "已过期 {{date}}": "Expired {{date}}",
+  "套餐剩余 / 总量": "Plan Left / Total",
+  "套餐到期": "Plan Expiry",
 };
 
 export function translateDocumentTitle(locale: AppLocale): string {

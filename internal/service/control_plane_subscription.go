@@ -20,27 +20,37 @@ import (
 // Subscription
 // ------------------------------------------------------------------
 
+// SubscriptionUserinfoResponse holds provider-reported traffic quota metadata.
+type SubscriptionUserinfoResponse struct {
+	Upload    int64  `json:"upload"`
+	Download  int64  `json:"download"`
+	Total     int64  `json:"total"`
+	Expire    string `json:"expire,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
 // SubscriptionResponse is the API response for a subscription.
 type SubscriptionResponse struct {
-	ID                      string `json:"id"`
-	Name                    string `json:"name"`
-	SourceType              string `json:"source_type"`
-	URL                     string `json:"url"`
-	Content                 string `json:"content"`
-	UpdateInterval          string `json:"update_interval"`
-	NodeCount               int    `json:"node_count"`
-	HealthyNodeCount        int    `json:"healthy_node_count"`
-	Ephemeral               bool   `json:"ephemeral"`
-	IncrementalAliveNodes   bool   `json:"incremental_alive_nodes"`
-	ChainProxy              bool   `json:"chain_proxy"`
-	ChainRelay              bool   `json:"chain_relay"`
-	EphemeralNodeEvictDelay string `json:"ephemeral_node_evict_delay"`
-	Enabled                 bool   `json:"enabled"`
-	DefaultRoutingDisabled  bool   `json:"default_routing_disabled"`
-	CreatedAt               string `json:"created_at"`
-	LastChecked             string `json:"last_checked,omitempty"`
-	LastUpdated             string `json:"last_updated,omitempty"`
-	LastError               string `json:"last_error,omitempty"`
+	ID                      string                        `json:"id"`
+	Name                    string                        `json:"name"`
+	SourceType              string                        `json:"source_type"`
+	URL                     string                        `json:"url"`
+	Content                 string                        `json:"content"`
+	UpdateInterval          string                        `json:"update_interval"`
+	NodeCount               int                           `json:"node_count"`
+	HealthyNodeCount        int                           `json:"healthy_node_count"`
+	Ephemeral               bool                          `json:"ephemeral"`
+	IncrementalAliveNodes   bool                          `json:"incremental_alive_nodes"`
+	ChainProxy              bool                          `json:"chain_proxy"`
+	ChainRelay              bool                          `json:"chain_relay"`
+	EphemeralNodeEvictDelay string                        `json:"ephemeral_node_evict_delay"`
+	Enabled                 bool                          `json:"enabled"`
+	DefaultRoutingDisabled  bool                          `json:"default_routing_disabled"`
+	CreatedAt               string                        `json:"created_at"`
+	LastChecked             string                        `json:"last_checked,omitempty"`
+	LastUpdated             string                        `json:"last_updated,omitempty"`
+	LastError               string                        `json:"last_error,omitempty"`
+	Userinfo                *SubscriptionUserinfoResponse `json:"userinfo,omitempty"`
 }
 
 func (s *ControlPlaneService) subToResponse(sub *subscription.Subscription) SubscriptionResponse {
@@ -92,6 +102,20 @@ func (s *ControlPlaneService) subToResponse(sub *subscription.Subscription) Subs
 		resp.LastUpdated = time.Unix(0, lu).UTC().Format(time.RFC3339Nano)
 	}
 	resp.LastError = sub.GetLastError()
+	if ui := sub.Userinfo(); ui != nil {
+		uiResp := &SubscriptionUserinfoResponse{
+			Upload:   ui.Upload,
+			Download: ui.Download,
+			Total:    ui.Total,
+		}
+		if ui.Expire > 0 {
+			uiResp.Expire = time.Unix(ui.Expire, 0).UTC().Format(time.RFC3339)
+		}
+		if ui.UpdatedAtNs > 0 {
+			uiResp.UpdatedAt = time.Unix(0, ui.UpdatedAtNs).UTC().Format(time.RFC3339Nano)
+		}
+		resp.Userinfo = uiResp
+	}
 	return resp
 }
 
@@ -502,6 +526,12 @@ func (s *ControlPlaneService) updateSubscriptionLocked(sub *subscription.Subscri
 	sub.SetDefaultRoutingDisabled(newDefaultRoutingDisabled)
 	sub.SetEphemeralNodeEvictDelayNs(newEphemeralNodeEvictDelay)
 	sub.UpdatedAtNs = now
+	if urlChanged {
+		sub.SetUserinfo(nil)
+		if s.Engine != nil {
+			s.Engine.MarkSubscriptionUserinfoDelete(sub.ID)
+		}
+	}
 
 	effects.chainChanged = oldChainProxy != newChainProxy || oldChainRelay != newChainRelay
 	effects.viewsChanged = nameChanged || enabledChanged || oldDefaultRoutingDisabled != newDefaultRoutingDisabled
@@ -553,6 +583,9 @@ func (s *ControlPlaneService) DeleteSubscription(id string) error {
 			s.Pool.RemoveNodeFromSub(h, id)
 		}
 		s.SubMgr.Unregister(id)
+		if s.Engine != nil {
+			s.Engine.MarkSubscriptionUserinfoDelete(id)
+		}
 	})
 
 	return deleteErr
