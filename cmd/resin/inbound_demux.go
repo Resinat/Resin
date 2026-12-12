@@ -292,10 +292,11 @@ func (s *inboundDemuxServer) closeActiveConns() {
 }
 
 type connChannelListener struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	conns  []net.Conn
-	closed bool
+	mu       sync.Mutex
+	notEmpty *sync.Cond // signaled when a conn is queued or the listener closes
+	notFull  *sync.Cond // signaled when a conn is dequeued or the listener closes
+	conns    []net.Conn
+	closed   bool
 }
 
 const connChannelListenerCapacity = 128
@@ -304,7 +305,14 @@ func newConnChannelListener() *connChannelListener {
 	l := &connChannelListener{
 		conns: make([]net.Conn, 0, connChannelListenerCapacity),
 	}
-	l.cond = sync.NewCond(&l.mu)
+	// Enqueue ("queue not full") and Accept ("queue not empty") must wait on
+	// separate conditions. With a single Cond, Signal wakes waiters in ticket
+	// order regardless of which side they belong to: wakeups destined for the
+	// consumer are consumed by producers that immediately re-park on the full
+	// condition, so the consumer can be stranded asleep behind thousands of
+	// queued producers while accepted connections pile up unhandled.
+	l.notEmpty = sync.NewCond(&l.mu)
+	l.notFull = sync.NewCond(&l.mu)
 	return l
 }
 
@@ -313,7 +321,7 @@ func (l *connChannelListener) Accept() (net.Conn, error) {
 	defer l.mu.Unlock()
 
 	for len(l.conns) == 0 && !l.closed {
-		l.cond.Wait()
+		l.notEmpty.Wait()
 	}
 	if len(l.conns) == 0 {
 		return nil, net.ErrClosed
@@ -322,7 +330,7 @@ func (l *connChannelListener) Accept() (net.Conn, error) {
 	conn := l.conns[0]
 	l.conns[0] = nil
 	l.conns = l.conns[1:]
-	l.cond.Signal()
+	l.notFull.Signal()
 	return conn, nil
 }
 
@@ -335,7 +343,8 @@ func (l *connChannelListener) Close() error {
 	l.closed = true
 	pending := append([]net.Conn(nil), l.conns...)
 	l.conns = nil
-	l.cond.Broadcast()
+	l.notEmpty.Broadcast()
+	l.notFull.Broadcast()
 	l.mu.Unlock()
 
 	for _, conn := range pending {
@@ -355,14 +364,14 @@ func (l *connChannelListener) Enqueue(conn net.Conn) error {
 	defer l.mu.Unlock()
 
 	for len(l.conns) >= connChannelListenerCapacity && !l.closed {
-		l.cond.Wait()
+		l.notFull.Wait()
 	}
 	if l.closed {
 		return net.ErrClosed
 	}
 
 	l.conns = append(l.conns, conn)
-	l.cond.Signal()
+	l.notEmpty.Signal()
 	return nil
 }
 
