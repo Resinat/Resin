@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Resinat/Resin/internal/proxy"
@@ -927,57 +928,94 @@ func TestInboundDemux_TryStartConnWorkerStopsOnceShutdownBegins(t *testing.T) {
 
 type queueConnStub struct{ net.Conn }
 
-func (queueConnStub) Read(_ []byte) (int, error)  { return 0, io.EOF }
-func (queueConnStub) Write(b []byte) (int, error) { return len(b), nil }
-func (queueConnStub) Close() error                { return nil }
+func (queueConnStub) Close() error { return nil }
 
-// Regression test for the connChannelListener lost-wakeup deadlock: the
-// consumer in Accept must never be stranded asleep while producers keep
-// enqueueing. With a shared Cond for both queue conditions, Signal could wake
-// producers that immediately re-parked on the full condition, leaving the
-// consumer behind them in the wakeup queue and wedging the inbound endpoint.
-func TestConnChannelListener_ConcurrentEnqueueAcceptDoesNotDeadlock(t *testing.T) {
+func fullConnChannelListener(t *testing.T) *connChannelListener {
+	t.Helper()
 	l := newConnChannelListener()
-	const producers = 8
-	const perProducer = 2000
-	total := producers * perProducer
-
-	consumed := make(chan struct{})
-	go func() {
-		defer close(consumed)
-		for i := 0; i < total; i++ {
-			if _, err := l.Accept(); err != nil {
-				t.Errorf("accept: %v", err)
-				return
-			}
+	for range connChannelListenerCapacity {
+		if err := l.Enqueue(queueConnStub{}); err != nil {
+			t.Fatal(err)
 		}
-	}()
+	}
+	return l
+}
 
-	var wg sync.WaitGroup
-	for p := 0; p < producers; p++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < perProducer; i++ {
-				if err := l.Enqueue(queueConnStub{}); err != nil {
+func TestConnChannelListener_ConcurrentEnqueueAcceptDoesNotDeadlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := fullConnChannelListener(t)
+		defer l.Close()
+
+		const producers = 4 * connChannelListenerCapacity
+		for range producers {
+			go func() {
+				if err := l.Enqueue(queueConnStub{}); err != nil && !errors.Is(err, net.ErrClosed) {
 					t.Errorf("enqueue: %v", err)
+				}
+			}()
+		}
+		synctest.Wait() // All producers are waiting on the full queue.
+
+		// Model the instant after a consumer drains a full queue, before
+		// any notified producer reacquires the lock. Only the producers
+		// still asleep are represented above. The next Enqueue stands in
+		// for the first producer to resume.
+		l.mu.Lock()
+		l.conns = l.conns[:0]
+		l.mu.Unlock()
+
+		consumed := 0
+		go func() {
+			for consumed < producers+1 {
+				if _, err := l.Accept(); err != nil {
 					return
 				}
+				consumed++
 			}
 		}()
-	}
+		synctest.Wait() // Accept is waiting on the empty queue.
 
-	produced := make(chan struct{})
-	go func() { wg.Wait(); close(produced) }()
+		// With a shared Cond, each enqueue wakes another producer until
+		// the queue fills, leaving the consumer asleep indefinitely.
+		if err := l.Enqueue(queueConnStub{}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if consumed != producers+1 {
+			t.Fatalf("accepted %d of %d connections before stalling", consumed, producers+1)
+		}
+	})
+}
 
-	select {
-	case <-produced:
-	case <-time.After(30 * time.Second):
-		t.Fatal("producers stalled in Enqueue: lost wakeup")
-	}
-	select {
-	case <-consumed:
-	case <-time.After(30 * time.Second):
-		t.Fatal("consumer stalled in Accept: lost wakeup")
-	}
+func TestConnChannelListener_CloseWakesAllWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		empty := newConnChannelListener()
+		full := fullConnChannelListener(t)
+
+		const waiters = 3
+		results := make(chan error, 2*waiters)
+		for range waiters {
+			go func() {
+				_, err := empty.Accept()
+				results <- err
+			}()
+			go func() { results <- full.Enqueue(queueConnStub{}) }()
+		}
+		synctest.Wait()
+		if len(results) != 0 {
+			t.Fatal("Accept or Enqueue returned before Close")
+		}
+
+		empty.Close()
+		full.Close()
+		synctest.Wait()
+		if len(results) != 2*waiters {
+			t.Fatalf("Close woke %d of %d waiters", len(results), 2*waiters)
+		}
+		for range len(results) {
+			if err := <-results; !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("blocked call returned %v, want net.ErrClosed", err)
+			}
+		}
+	})
 }
