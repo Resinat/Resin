@@ -924,3 +924,60 @@ func TestInboundDemux_TryStartConnWorkerStopsOnceShutdownBegins(t *testing.T) {
 		t.Fatal("timed out waiting for shutdown after worker completion")
 	}
 }
+
+type queueConnStub struct{ net.Conn }
+
+func (queueConnStub) Read(_ []byte) (int, error)  { return 0, io.EOF }
+func (queueConnStub) Write(b []byte) (int, error) { return len(b), nil }
+func (queueConnStub) Close() error                { return nil }
+
+// Regression test for the connChannelListener lost-wakeup deadlock: the
+// consumer in Accept must never be stranded asleep while producers keep
+// enqueueing. With a shared Cond for both queue conditions, Signal could wake
+// producers that immediately re-parked on the full condition, leaving the
+// consumer behind them in the wakeup queue and wedging the inbound endpoint.
+func TestConnChannelListener_ConcurrentEnqueueAcceptDoesNotDeadlock(t *testing.T) {
+	l := newConnChannelListener()
+	const producers = 8
+	const perProducer = 2000
+	total := producers * perProducer
+
+	consumed := make(chan struct{})
+	go func() {
+		defer close(consumed)
+		for i := 0; i < total; i++ {
+			if _, err := l.Accept(); err != nil {
+				t.Errorf("accept: %v", err)
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for p := 0; p < producers; p++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < perProducer; i++ {
+				if err := l.Enqueue(queueConnStub{}); err != nil {
+					t.Errorf("enqueue: %v", err)
+					return
+				}
+			}
+		}()
+	}
+
+	produced := make(chan struct{})
+	go func() { wg.Wait(); close(produced) }()
+
+	select {
+	case <-produced:
+	case <-time.After(30 * time.Second):
+		t.Fatal("producers stalled in Enqueue: lost wakeup")
+	}
+	select {
+	case <-consumed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("consumer stalled in Accept: lost wakeup")
+	}
+}
