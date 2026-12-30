@@ -7,6 +7,7 @@ import (
 
 	"github.com/Resinat/Resin/internal/config"
 	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/platform"
 	"github.com/Resinat/Resin/internal/subscription"
 	"github.com/Resinat/Resin/internal/testutil"
 )
@@ -60,5 +61,60 @@ func TestNodePoolStatsAdapter_HealthyNodesRequiresOutbound(t *testing.T) {
 	}
 	if got, want := adapter.UniqueHealthyEgressIPCount(), 1; got != want {
 		t.Fatalf("unique_healthy_egress_ips: got %d, want %d", got, want)
+	}
+}
+
+func TestNodePoolStatsAdapter_ExcludesGloballyBlockedIPsAndRegions(t *testing.T) {
+	_, _ = platform.ReplaceBlockedIPs(nil)
+	_, _ = platform.ReplaceBlockedRegions(nil)
+	t.Cleanup(func() {
+		_, _ = platform.ReplaceBlockedIPs(nil)
+		_, _ = platform.ReplaceBlockedRegions(nil)
+	})
+
+	subMgr, pool := newBootstrapTestRuntime(config.NewDefaultRuntimeConfig())
+	adapter := &runtimeStatsAdapter{
+		pool: pool,
+		geoLookup: func(ip netip.Addr) string {
+			if ip == netip.MustParseAddr("203.0.113.21") {
+				return "ru"
+			}
+			return "us"
+		},
+	}
+
+	sub := subscription.NewSubscription("sub-1", "sub-1", "https://example.com/sub1", true, false)
+	subMgr.Register(sub)
+
+	addHealthyNode := func(raw, ip string) {
+		h := node.HashFromRawOptions([]byte(raw))
+		e := node.NewNodeEntry(h, nil, time.Now(), 0)
+		e.AddSubscriptionID(sub.ID)
+		sub.ManagedNodes().StoreNode(h, subscription.ManagedNode{Tags: []string{"ok"}})
+		ob := testutil.NewNoopOutbound()
+		e.Outbound.Store(&ob)
+		e.SetEgressIP(netip.MustParseAddr(ip))
+		pool.LoadNodeFromBootstrap(e)
+	}
+
+	addHealthyNode(`{"type":"direct","server":"10.0.0.1","port":443}`, "203.0.113.20")
+	addHealthyNode(`{"type":"direct","server":"10.0.0.2","port":443}`, "203.0.113.21")
+	addHealthyNode(`{"type":"direct","server":"10.0.0.3","port":443}`, "203.0.113.22")
+
+	if _, err := platform.ReplaceBlockedIPs([]string{"203.0.113.22"}); err != nil {
+		t.Fatalf("ReplaceBlockedIPs: %v", err)
+	}
+	if _, err := platform.ReplaceBlockedRegions([]string{"RU"}); err != nil {
+		t.Fatalf("ReplaceBlockedRegions: %v", err)
+	}
+
+	if got, want := adapter.EgressIPCount(), 1; got != want {
+		t.Fatalf("egress_ip_count: got %d, want %d", got, want)
+	}
+	if got, want := adapter.UniqueHealthyEgressIPCount(), 1; got != want {
+		t.Fatalf("healthy_egress_ip_count: got %d, want %d", got, want)
+	}
+	if got, want := adapter.BlockedEgressIPCount(), 2; got != want {
+		t.Fatalf("blocked_egress_ip_count: got %d, want %d", got, want)
 	}
 }

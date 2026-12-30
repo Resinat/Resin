@@ -786,6 +786,7 @@ export function DashboardPage() {
         healthy_nodes: 0,
         egress_ip_count: 0,
         healthy_egress_ip_count: 0,
+        blocked_egress_ip_count: 0,
       },
       snapshot_latency_global: globalSnapshotQuery.data?.snapshot_latency_global ?? {
         generated_at: "",
@@ -874,6 +875,7 @@ export function DashboardPage() {
 
   const snapshotNodePool = globalData?.snapshot_node_pool;
   const uniqueHealthyEgressIPs = snapshotNodePool?.healthy_egress_ip_count ?? 0;
+  const blockedEgressIPs = snapshotNodePool?.blocked_egress_ip_count ?? 0;
   const nodeHealthRate = snapshotNodePool ? successRate(snapshotNodePool.total_nodes, snapshotNodePool.healthy_nodes) : 0;
 
   const activeLatencyHistogram = globalData?.snapshot_latency_global.buckets ?? [];
@@ -944,9 +946,14 @@ export function DashboardPage() {
               {t("健康")} {formatCount(snapshotNodePool?.healthy_nodes ?? 0)} / {t("总计")} {formatCount(snapshotNodePool?.total_nodes ?? 0)}
             </p>
           </div>
-          <Badge className="dashboard-kpi-badge" variant={nodeHealthRate >= 0.75 ? "success" : "warning"}>
-            {formatCount(uniqueHealthyEgressIPs)} IP
-          </Badge>
+          <div className="dashboard-kpi-badge-group">
+            <Badge className="dashboard-kpi-badge" variant={nodeHealthRate >= 0.75 ? "success" : "warning"}>
+              {formatCount(uniqueHealthyEgressIPs)} IP
+            </Badge>
+            <span className={`dashboard-kpi-badge-sub${blockedEgressIPs > 0 ? " is-blocked" : ""}`}>
+              {t("已拉黑")} {formatCount(blockedEgressIPs)} IP
+            </span>
+          </div>
         </Card>
 
         <Card className="dashboard-kpi-card">

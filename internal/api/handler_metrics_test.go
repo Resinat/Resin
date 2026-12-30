@@ -19,6 +19,7 @@ type testPlatformStats struct {
 	healthyNodes         int
 	egressIPCount        int
 	healthyEgressIPCount int
+	blockedEgressIPCount int
 }
 
 func (s testPlatformStats) TotalNodes() int    { return s.totalNodes }
@@ -26,6 +27,9 @@ func (s testPlatformStats) HealthyNodes() int  { return s.healthyNodes }
 func (s testPlatformStats) EgressIPCount() int { return s.egressIPCount }
 func (s testPlatformStats) UniqueHealthyEgressIPCount() int {
 	return s.healthyEgressIPCount
+}
+func (s testPlatformStats) BlockedEgressIPCount() int {
+	return s.blockedEgressIPCount
 }
 
 func (s testPlatformStats) LeaseCountsByPlatform() map[string]int { return nil }

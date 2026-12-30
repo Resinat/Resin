@@ -471,6 +471,7 @@ func HandleSnapshotNodePool(mgr *metrics.Manager) http.Handler {
 			"healthy_nodes":           stats.HealthyNodes(),
 			"egress_ip_count":         stats.EgressIPCount(),
 			"healthy_egress_ip_count": stats.UniqueHealthyEgressIPCount(),
+			"blocked_egress_ip_count": stats.BlockedEgressIPCount(),
 		})
 	})
 }
