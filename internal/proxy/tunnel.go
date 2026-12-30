@@ -13,6 +13,7 @@ import (
 	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/outbound"
+	"github.com/Resinat/Resin/internal/platform"
 	"github.com/Resinat/Resin/internal/routing"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -68,6 +69,11 @@ func (r *firstByteReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+const (
+	maxStatelessConnectAttempts = 3
+	statelessRetryDialTimeout   = 4 * time.Second
+)
+
 func prepareConnectTunnel(
 	ctx context.Context,
 	deps tunnelDeps,
@@ -79,68 +85,109 @@ func prepareConnectTunnel(
 		return prepareDirectConnectTunnel(ctx, deps, target)
 	}
 
-	routed, routeErr := resolveRoutedOutbound(deps.router, deps.pool, platformName, account, target)
-	if routeErr != nil {
-		return tunnelPrepareResult{proxyErr: routeErr}
+	maxAttempts := 1
+	if account == "" {
+		maxAttempts = maxStatelessConnectAttempts
 	}
 
 	domain := netutil.ExtractDomain(target)
-	nodeHashRaw := routed.Route.NodeHash
-	if deps.health != nil {
-		go recordLatencyForVersion(deps.health, nodeHashRaw, routed.Route.NodeVersion, domain, nil)
-	}
+	var tried map[node.Hash]struct{}
+	var lastFail tunnelPrepareResult
 
-	rawConn, err := routed.Outbound.DialContext(ctx, "tcp", M.ParseSocksaddr(target))
-	if err != nil {
-		proxyErr := classifyConnectError(err)
-		if proxyErr == nil {
-			return tunnelPrepareResult{
-				route:    routed.Route,
-				canceled: true,
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		routed, routeErr := resolveRoutedOutbound(deps.router, deps.pool, platformName, account, target)
+		if routeErr != nil {
+			if attempt == 0 {
+				return tunnelPrepareResult{proxyErr: routeErr}
+			}
+			return lastFail
+		}
+		if attempt == 0 && maxAttempts > 1 && !platform.IsPlatformDialRetryEnabled(routed.Route.PlatformID) {
+			maxAttempts = 1
+		}
+		if attempt > 0 {
+			if _, seen := tried[routed.Route.NodeHash]; seen {
+				return lastFail
 			}
 		}
-		if deps.health != nil {
-			recordPassiveFailureAsync(deps.health, routed.Route, err, node.RelayInfo{})
+		if maxAttempts > 1 {
+			if tried == nil {
+				tried = make(map[node.Hash]struct{}, maxAttempts)
+			}
+			tried[routed.Route.NodeHash] = struct{}{}
 		}
+
+		nodeHashRaw := routed.Route.NodeHash
+		if deps.health != nil {
+			go recordLatencyForVersion(deps.health, nodeHashRaw, routed.Route.NodeVersion, domain, nil)
+		}
+
+		dialCtx := ctx
+		var dialCancel context.CancelFunc
+		if maxAttempts > 1 && attempt < maxAttempts-1 {
+			dialCtx, dialCancel = context.WithTimeout(ctx, statelessRetryDialTimeout)
+		}
+		rawConn, err := routed.Outbound.DialContext(dialCtx, "tcp", M.ParseSocksaddr(target))
+		if dialCancel != nil {
+			dialCancel()
+		}
+		if err != nil {
+			proxyErr := classifyConnectError(err)
+			if proxyErr == nil {
+				return tunnelPrepareResult{
+					route:    routed.Route,
+					canceled: true,
+				}
+			}
+			if deps.health != nil {
+				recordPassiveFailureAsync(deps.health, routed.Route, err, node.RelayInfo{})
+			}
+			lastFail = tunnelPrepareResult{
+				route:         routed.Route,
+				proxyErr:      proxyErr,
+				upstreamStage: "connect_dial",
+				upstreamErr:   err,
+			}
+			if ctx.Err() != nil {
+				return lastFail
+			}
+			continue
+		}
+
+		relayInfo := node.RelayInfoFromConn(rawConn)
+		recordResult := func(ok bool, err error) {
+			if deps.health != nil {
+				if ok {
+					recordPassiveResultAsync(deps.health, routed.Route, true, relayInfo)
+				} else {
+					recordPassiveFailureAsync(deps.health, routed.Route, relayInfo.WrapError(err), relayInfo)
+				}
+			}
+		}
+
+		var upstreamBase net.Conn = rawConn
+		if deps.metricsSink != nil {
+			deps.metricsSink.OnConnectionLifecycle(ConnectionOutbound, ConnectionOpen)
+			upstreamBase = newCountingConn(rawConn, deps.metricsSink)
+		}
+
+		upstreamConn := newTLSLatencyConn(upstreamBase, func(latency time.Duration) {
+			if deps.health != nil {
+				recordLatencyForVersion(deps.health, nodeHashRaw, routed.Route.NodeVersion, domain, &latency)
+			}
+		})
+
 		return tunnelPrepareResult{
-			route:         routed.Route,
-			proxyErr:      proxyErr,
-			upstreamStage: "connect_dial",
-			upstreamErr:   err,
+			route: routed.Route,
+			relay: relayInfo,
+			session: &preparedTunnel{
+				upstreamConn: upstreamConn,
+				recordResult: recordResult,
+			},
 		}
 	}
 
-	relayInfo := node.RelayInfoFromConn(rawConn)
-	recordResult := func(ok bool, err error) {
-		if deps.health != nil {
-			if ok {
-				recordPassiveResultAsync(deps.health, routed.Route, true, relayInfo)
-			} else {
-				recordPassiveFailureAsync(deps.health, routed.Route, relayInfo.WrapError(err), relayInfo)
-			}
-		}
-	}
-
-	var upstreamBase net.Conn = rawConn
-	if deps.metricsSink != nil {
-		deps.metricsSink.OnConnectionLifecycle(ConnectionOutbound, ConnectionOpen)
-		upstreamBase = newCountingConn(rawConn, deps.metricsSink)
-	}
-
-	upstreamConn := newTLSLatencyConn(upstreamBase, func(latency time.Duration) {
-		if deps.health != nil {
-			recordLatencyForVersion(deps.health, nodeHashRaw, routed.Route.NodeVersion, domain, &latency)
-		}
-	})
-
-	return tunnelPrepareResult{
-		route: routed.Route,
-		relay: relayInfo,
-		session: &preparedTunnel{
-			upstreamConn: upstreamConn,
-			recordResult: recordResult,
-		},
-	}
+	return lastFail
 }
 
 func prepareDirectConnectTunnel(ctx context.Context, deps tunnelDeps, target string) tunnelPrepareResult {

@@ -763,6 +763,9 @@ Note: Once enabled, requests without authentication information are rejected ins
   "总请求": "Total requests",
   "最近错误：{{message}}": "Recent error: {{message}}",
   "配置已更新（{{count}} 项变更）": "Config updated ({{count}} changes)",
+  "连接失败自动换节点": "Auto-switch node on dial failure",
+  "默认开启。无账号随机/轮询请求遇到上游节点瞬时建连失败时，自动切换下一个健康节点重试（最多 2 次）；带账号粘性会话不受影响。":
+    "On by default. Retries up to 2 times with the next healthy node when an accountless request hits an upstream dial failure; sticky account sessions are unaffected.",
 };
 
 export function translateDocumentTitle(locale: AppLocale): string {

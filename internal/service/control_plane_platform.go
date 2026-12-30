@@ -32,6 +32,7 @@ type PlatformResponse struct {
 	ReverseProxyFixedAccountHeader   string   `json:"reverse_proxy_fixed_account_header"`
 	AllocationPolicy                 string   `json:"allocation_policy"`
 	PassiveCircuitBreakerDisabled    bool     `json:"passive_circuit_breaker_disabled"`
+	DialRetryEnabled                 bool     `json:"dial_retry_enabled"`
 	UpdatedAt                        string   `json:"updated_at"`
 }
 
@@ -50,6 +51,7 @@ func platformToResponse(p model.Platform) PlatformResponse {
 		ReverseProxyFixedAccountHeader:   fixedHeader,
 		AllocationPolicy:                 p.AllocationPolicy,
 		PassiveCircuitBreakerDisabled:    p.PassiveCircuitBreakerDisabled,
+		DialRetryEnabled:                 platform.IsPlatformDialRetryEnabled(p.ID),
 		UpdatedAt:                        time.Unix(0, p.UpdatedAtNs).UTC().Format(time.RFC3339Nano),
 	}
 }
@@ -334,6 +336,7 @@ type CreatePlatformRequest struct {
 	ReverseProxyFixedAccountHeader   *string  `json:"reverse_proxy_fixed_account_header"`
 	AllocationPolicy                 *string  `json:"allocation_policy"`
 	PassiveCircuitBreakerDisabled    *bool    `json:"passive_circuit_breaker_disabled"`
+	DialRetryEnabled                 *bool    `json:"dial_retry_enabled"`
 }
 
 // CreatePlatform creates a new platform.
@@ -399,6 +402,11 @@ func (s *ControlPlaneService) CreatePlatform(req CreatePlatformRequest) (*Platfo
 	mp, plat, svcErr := s.compileAndUpsertPlatform(id, cfg)
 	if svcErr != nil {
 		return nil, svcErr
+	}
+	if req.DialRetryEnabled != nil {
+		if err := platform.SetPlatformDialRetryEnabled(id, *req.DialRetryEnabled); err != nil {
+			return nil, internal("persist platform dial retry", err)
+		}
 	}
 
 	// Register in topology pool.
@@ -508,6 +516,13 @@ func (s *ControlPlaneService) UpdatePlatform(id string, patchJSON json.RawMessag
 	} else if ok {
 		cfg.PassiveCircuitBreakerDisabled = disabled
 	}
+	if dialRetry, ok, err := patch.optionalBool("dial_retry_enabled"); err != nil {
+		return nil, err
+	} else if ok {
+		if err := platform.SetPlatformDialRetryEnabled(id, dialRetry); err != nil {
+			return nil, internal("persist platform dial retry", err)
+		}
+	}
 	if err := validatePlatformConfig(&cfg, regionFiltersPatched); err != nil {
 		return nil, err
 	}
@@ -539,6 +554,7 @@ func (s *ControlPlaneService) DeletePlatform(id string) error {
 		return internal("delete platform", err)
 	}
 	s.Pool.UnregisterPlatform(id)
+	_ = platform.SetPlatformDialRetryEnabled(id, true)
 	return nil
 }
 
