@@ -198,6 +198,21 @@ func (r *Router) decideStickyLease(
 		loaded = false
 	}
 
+	// When the platform has a pinned egress IP and the existing lease points to
+	// another IP, switch immediately whenever the pinned IP is routable (or when
+	// strict pinning is enabled without fallback).
+	if loaded {
+		if fixed, hasFixed := platform.GetPlatformFixedEgress(plat.ID); hasFixed && current.EgressIP.Unmap() != fixed.IP {
+			if !fixed.Fallback {
+				invalidation = leaseInvalidationRemove
+				loaded = false
+			} else if _, ok := chooseSameIPRotationCandidate(plat, r.pool, fixed.IP, targetDomain, r.authorities(), r.p2cWindow()); ok {
+				invalidation = leaseInvalidationRemove
+				loaded = false
+			}
+		}
+	}
+
 	if loaded {
 		if newLease, hitResult, ok := r.tryLeaseHit(plat, account, current, nowNs); ok {
 			return newLease, xsync.UpdateOp, hitResult, nil
@@ -411,6 +426,68 @@ func (r *Router) selectLiveRandomRoute(
 	stats *IPLoadStats,
 	targetDomain string,
 ) (node.Hash, *node.NodeEntry, uint64, error) {
+	// Prioritize the platform's pinned egress IP when configured, without
+	// removing other routable nodes from the platform's view.
+	if fixed, hasFixed := platform.GetPlatformFixedEgress(plat.ID); hasFixed {
+		if h, entry, version, ok := r.pickHealthyNodeForIP(plat, fixed.IP, targetDomain); ok {
+			return h, entry, version, nil
+		}
+		if !fixed.Fallback {
+			return node.Zero, nil, 0, ErrNoAvailableNodes
+		}
+		// Steady failover: pick one healthy candidate node and atomically
+		// promote its egress IP to be the platform's new unique pinned IP so
+		// all concurrent and subsequent requests converge on a single IP.
+		h, entry, version, err := r.pickLiveRandomNode(plat, stats, targetDomain)
+		if err != nil {
+			return node.Zero, nil, 0, err
+		}
+		if candidateIP := entry.GetEgressIP().Unmap(); candidateIP.IsValid() {
+			activeIP, promoted := platform.PromotePlatformFixedEgressIP(plat.ID, fixed.IP, candidateIP)
+			if !promoted && activeIP.IsValid() && activeIP != candidateIP {
+				if wh, wentry, wver, ok := r.pickHealthyNodeForIP(plat, activeIP, targetDomain); ok {
+					return wh, wentry, wver, nil
+				}
+			}
+		}
+		return h, entry, version, nil
+	}
+
+	return r.pickLiveRandomNode(plat, stats, targetDomain)
+}
+
+func (r *Router) pickHealthyNodeForIP(
+	plat *platform.Platform,
+	targetIP netip.Addr,
+	targetDomain string,
+) (node.Hash, *node.NodeEntry, uint64, bool) {
+	h, ok := chooseSameIPRotationCandidate(
+		plat,
+		r.pool,
+		targetIP,
+		targetDomain,
+		r.authorities(),
+		r.p2cWindow(),
+	)
+	if !ok {
+		return node.Zero, nil, 0, false
+	}
+	entry, exists := r.pool.GetEntry(h)
+	if !exists {
+		return node.Zero, nil, 0, false
+	}
+	version := entry.RoutingVersion()
+	if !entry.IsHealthy() {
+		return node.Zero, nil, 0, false
+	}
+	return h, entry, version, true
+}
+
+func (r *Router) pickLiveRandomNode(
+	plat *platform.Platform,
+	stats *IPLoadStats,
+	targetDomain string,
+) (node.Hash, *node.NodeEntry, uint64, error) {
 	var lastMissing node.Hash
 	for i := 0; i < livePickAttempts; i++ {
 		h, err := randomRoute(plat, stats, r.pool, targetDomain, r.authorities(), r.p2cWindow())
@@ -423,7 +500,6 @@ func (r *Router) selectLiveRandomRoute(
 			if entry.IsHealthy() {
 				return h, entry, version, nil
 			}
-
 		}
 		lastMissing = h
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/Resinat/Resin/internal/metrics"
 	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/platform"
 	"github.com/Resinat/Resin/internal/proxy"
 	"github.com/Resinat/Resin/internal/requestlog"
 	"github.com/Resinat/Resin/internal/routing"
@@ -56,6 +57,9 @@ func run() error {
 	engine, dbCloser, err := state.PersistenceBootstrap(envCfg.StateDir, envCfg.CacheDir)
 	if err != nil {
 		return fmt.Errorf("persistence bootstrap: %w", err)
+	}
+	if err := platform.SetPlatformFixedIPsFilePath(filepath.Join(envCfg.StateDir, "platform-fixed-ips.json")); err != nil {
+		log.Printf("WARN: load platform fixed egress IPs failed: %v", err)
 	}
 	log.Println("Persistence bootstrap complete")
 

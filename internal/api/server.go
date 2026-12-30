@@ -84,6 +84,9 @@ func NewServerWithAddress(
 		authed.Handle("DELETE /api/v1/platforms/{id}", HandleDeletePlatform(cp))
 		authed.Handle("POST /api/v1/platforms/{id}/actions/reset-to-default", HandleResetPlatform(cp))
 		authed.Handle("POST /api/v1/platforms/{id}/actions/rebuild-routable-view", HandleRebuildPlatform(cp))
+		authed.Handle("GET /api/v1/platforms/{id}/fixed-egress-ip", HandleGetPlatformFixedEgressIP(cp))
+		authed.Handle("PUT /api/v1/platforms/{id}/fixed-egress-ip", HandleSetPlatformFixedEgressIP(cp))
+		authed.Handle("DELETE /api/v1/platforms/{id}/fixed-egress-ip", HandleClearPlatformFixedEgressIP(cp))
 
 		// Endpoints.
 		authed.Handle("GET /api/v1/endpoints", HandleListEndpoints(cp))

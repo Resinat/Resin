@@ -168,3 +168,45 @@ export async function clearAllPlatformLeases(id: string): Promise<void> {
     method: "DELETE",
   });
 }
+
+export type PlatformCandidateEgressIP = {
+  egress_ip: string;
+  region: string;
+  node_count: number;
+};
+
+export type PlatformFixedEgressIPResponse = {
+  platform_id: string;
+  fixed_egress_ip: string;
+  fallback_on_failure: boolean;
+  fallback_active: boolean;
+  routable_node_count: number;
+  evicted_leases?: number;
+  available_egress_ips: PlatformCandidateEgressIP[];
+};
+
+export async function getPlatformFixedEgressIP(id: string): Promise<PlatformFixedEgressIPResponse> {
+  return apiRequest<PlatformFixedEgressIPResponse>(`${basePath}/${id}/fixed-egress-ip`);
+}
+
+export async function setPlatformFixedEgressIP(
+  id: string,
+  fixedEgressIP: string,
+  fallbackOnFailure = false,
+  evictLeases = true,
+): Promise<PlatformFixedEgressIPResponse> {
+  return apiRequest<PlatformFixedEgressIPResponse>(`${basePath}/${id}/fixed-egress-ip`, {
+    method: "PUT",
+    body: {
+      fixed_egress_ip: fixedEgressIP,
+      fallback_on_failure: fallbackOnFailure,
+      evict_leases: evictLeases,
+    },
+  });
+}
+
+export async function clearPlatformFixedEgressIP(id: string): Promise<PlatformFixedEgressIPResponse> {
+  return apiRequest<PlatformFixedEgressIPResponse>(`${basePath}/${id}/fixed-egress-ip`, {
+    method: "DELETE",
+  });
+}
