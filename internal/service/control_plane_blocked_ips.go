@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"net/netip"
+	"sort"
 	"strings"
 
 	"github.com/Resinat/Resin/internal/node"
@@ -498,23 +499,83 @@ func (s *ControlPlaneService) RefreshOpenASNNow(ctx context.Context) (riskcheck.
 	if err != nil {
 		return status, internal("refresh openasn", err)
 	}
+	_, _ = s.SyncResidentialPlatforms()
 	return status, nil
 }
 
-// ListRiskCheckResults returns cached risk scan entries, filling missing country codes from local GeoIP.
+// GetResidentialASNStatus returns the curated residential ASN whitelist status.
+func (s *ControlPlaneService) GetResidentialASNStatus() riskcheck.ResidentialASNStatus {
+	return riskcheck.GetResidentialASNStatus()
+}
+
+// RefreshResidentialASNNow downloads and merges the latest upstream residential ASN dataset.
+func (s *ControlPlaneService) RefreshResidentialASNNow(ctx context.Context) (riskcheck.ResidentialASNStatus, error) {
+	status, err := riskcheck.RefreshResidentialASNNow(ctx)
+	if err != nil {
+		return status, internal("refresh residential asn", err)
+	}
+	_, _ = s.SyncResidentialPlatforms()
+	return status, nil
+}
+
+// ListRiskCheckResults returns cached risk scan entries, enriching country codes, OpenASN tags, and subscriptions.
 func (s *ControlPlaneService) ListRiskCheckResults(highOnly bool) ([]riskcheck.Result, error) {
 	if s == nil || s.RiskScanner == nil {
 		return nil, notFound("risk scanner not initialized")
 	}
+
+	ipSubs := make(map[string]map[string]struct{})
+	if s.Pool != nil && s.SubMgr != nil {
+		s.Pool.Range(func(_ node.Hash, entry *node.NodeEntry) bool {
+			if entry == nil {
+				return true
+			}
+			ip := entry.GetEgressIP()
+			if !ip.IsValid() {
+				return true
+			}
+			ipStr := ip.Unmap().String()
+			for _, subID := range entry.SubscriptionIDs() {
+				sub := s.SubMgr.Lookup(subID)
+				if sub == nil {
+					continue
+				}
+				name := strings.TrimSpace(sub.Name())
+				if name == "" {
+					continue
+				}
+				set, ok := ipSubs[ipStr]
+				if !ok {
+					set = make(map[string]struct{})
+					ipSubs[ipStr] = set
+				}
+				set[name] = struct{}{}
+			}
+			return true
+		})
+	}
+
 	items := s.RiskScanner.ListResults(highOnly)
 	for i := range items {
 		if len(items[i].Tags) == 0 {
 			items[i].Tags = riskcheck.NormalizeTags(items[i].IPType, items[i].IsProxy)
 		}
-		if items[i].CountryCode == "" && s.GeoIP != nil {
-			if addr, err := netip.ParseAddr(items[i].IP); err == nil {
-				items[i].CountryCode = strings.ToLower(s.GeoIP.Lookup(addr))
+		if addr, err := netip.ParseAddr(items[i].IP); err == nil {
+			u := addr.Unmap()
+			if asnInfo, ok := riskcheck.LookupOpenASN(u); ok {
+				items[i].Tags = riskcheck.MergeOpenASNTags(items[i].Tags, asnInfo.Tags)
 			}
+			if items[i].CountryCode == "" && s.GeoIP != nil {
+				items[i].CountryCode = strings.ToLower(s.GeoIP.Lookup(u))
+			}
+		}
+		if subSet, ok := ipSubs[items[i].IP]; ok && len(subSet) > 0 {
+			subs := make([]string, 0, len(subSet))
+			for name := range subSet {
+				subs = append(subs, name)
+			}
+			sort.Strings(subs)
+			items[i].Subscriptions = subs
 		}
 	}
 	return items, nil

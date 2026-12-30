@@ -98,6 +98,7 @@ export type RiskCheckResult = {
   country_code?: string;
   tags?: string[];
   blacklists?: string[];
+  subscriptions?: string[];
   auto_blocked: boolean;
   checked_at: string;
 };
@@ -133,4 +134,38 @@ export type OpenASNStatus = {
   db_mtime: string;
   next_scheduled_update: string;
   last_error?: string;
+};
+
+export type ResidentialASNStatus = {
+  loaded: boolean;
+  country_count: number;
+  asn_count: number;
+  source: string;
+  refreshed_at: string;
+  next_scheduled_update: string;
+  last_error?: string;
+};
+
+export type ResidentialConfig = {
+  enabled: boolean;
+  suffix: string;
+  include_mobile: boolean;
+  max_risk_score: number;
+  exclude_proxy: boolean;
+  extra_regions: string[];
+};
+
+export type ResidentialPlatformItem = {
+  id: string;
+  name: string;
+  region: string;
+  routable_node_count: number;
+  unique_egress_ip_count: number;
+};
+
+export type ResidentialPlatformsResponse = {
+  config: ResidentialConfig;
+  platforms: ResidentialPlatformItem[];
+  created?: string[];
+  evicted_leases?: number;
 };

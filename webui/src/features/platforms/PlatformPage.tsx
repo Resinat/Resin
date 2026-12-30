@@ -18,6 +18,7 @@ import { useI18n } from "../../i18n";
 import { formatApiErrorMessage } from "../../lib/error-message";
 import { readPageSize, savePageSize } from "../../lib/page-size";
 import { formatGoDuration, formatRelativeTime } from "../../lib/time";
+import { getResidentialPlatformsConfig } from "../blockedIPs/api";
 import { createPlatform, listPlatforms } from "./api";
 import {
   allocationPolicies,
@@ -69,6 +70,13 @@ export function PlatformPage() {
     refetchInterval: 30_000,
     placeholderData: (prev) => prev,
   });
+
+  const residentialQuery = useQuery({
+    queryKey: ["residential-platforms-config"],
+    queryFn: () => getResidentialPlatformsConfig(),
+    staleTime: 60_000,
+  });
+  const resSuffix = (residentialQuery.data?.config?.suffix || "_home").toLowerCase();
 
   const platforms = platformsQuery.data?.items ?? EMPTY_PLATFORMS;
 
@@ -190,9 +198,16 @@ export function PlatformPage() {
               >
                 <div className="platform-tile-head">
                   <p>{platform.name}</p>
-                  <Badge variant={platform.id === ZERO_UUID ? "warning" : "success"}>
-                    {platform.id === ZERO_UUID ? t("内置平台") : t("自定义平台")}
-                  </Badge>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    {resSuffix &&
+                    platform.name.length > resSuffix.length &&
+                    platform.name.toLowerCase().endsWith(resSuffix) ? (
+                      <Badge variant="info">{t("自动维护")}</Badge>
+                    ) : null}
+                    <Badge variant={platform.id === ZERO_UUID ? "warning" : "success"}>
+                      {platform.id === ZERO_UUID ? t("内置平台") : t("自定义平台")}
+                    </Badge>
+                  </div>
                 </div>
                 <div className="platform-tile-facts">
                   <span className="platform-fact">

@@ -23,6 +23,7 @@ type Hooks struct {
 	CollectEgressIPs   func() []netip.Addr
 	BlockIPs           func(ips []string, evictLeases bool) (int, error)
 	NewProxyHTTPClient func(platformID string) (*http.Client, func(), error)
+	OnScanUpdated      func()
 }
 
 func isRateLimitOrBlockErr(err error) bool {
@@ -153,6 +154,16 @@ func (s *Scanner) GetConfig() Config {
 	return s.cfg
 }
 
+func shouldAutoBlockResult(res Result, threshold int) (bool, string) {
+	if res.CountryCode != "" && platform.IsRegionBlocked(res.CountryCode) {
+		return true, fmt.Sprintf("blocked_region=%s", res.CountryCode)
+	}
+	if res.Score >= threshold {
+		return true, fmt.Sprintf("score=%d>=%d", res.Score, threshold)
+	}
+	return false, ""
+}
+
 // UpdateConfig validates, persists, and applies a new scanner config.
 func (s *Scanner) UpdateConfig(next Config) (Config, error) {
 	norm, err := next.Normalize()
@@ -170,7 +181,7 @@ func (s *Scanner) UpdateConfig(next Config) (Config, error) {
 			if addr, parseErr := netip.ParseAddr(ipStr); parseErr == nil && platform.IsEgressIPAllowed(addr) {
 				continue
 			}
-			if item.Score >= norm.Threshold && !item.AutoBlocked {
+			if hit, _ := shouldAutoBlockResult(item, norm.Threshold); hit && !item.AutoBlocked {
 				toBlock = append(toBlock, ipStr)
 			}
 		}
@@ -346,7 +357,7 @@ func (s *Scanner) RunScanOnce(ctx context.Context) {
 		cached, ok := s.cache[ipStr]
 		if ok && cached.Provider == cfg.Provider {
 			if ts, err := time.Parse(time.RFC3339, cached.CheckedAt); err == nil && now.Sub(ts) < cacheTTL {
-				if cfg.AutoBlock && cached.Score >= cfg.Threshold {
+				if hit, _ := shouldAutoBlockResult(cached, cfg.Threshold); cfg.AutoBlock && hit {
 					cachedHighRisk = append(cachedHighRisk, ipStr)
 				}
 				continue
@@ -442,13 +453,16 @@ func (s *Scanner) RunScanOnce(ctx context.Context) {
 		s.mu.Unlock()
 	}()
 
-	// Enrich result tags with local OpenASN classification when available (0ms mmap lookup).
+	// Enrich result tags & missing country code with local OpenASN classification (0ms mmap lookup).
 	enrichWithOpenASN := func(ipStr string, res Result) Result {
 		if addr, err := netip.ParseAddr(ipStr); err == nil {
 			if asnInfo, ok := LookupOpenASN(addr); ok {
-				res.Tags = MergeTags(res.Tags, asnInfo.Tags)
+				res.Tags = MergeOpenASNTags(res.Tags, asnInfo.Tags)
 				if asnInfo.IsProxy {
 					res.IsProxy = true
+				}
+				if res.CountryCode == "" && asnInfo.Country != "" {
+					res.CountryCode = asnInfo.Country
 				}
 			}
 		}
@@ -460,14 +474,14 @@ func (s *Scanner) RunScanOnce(ctx context.Context) {
 		checked++
 		parsedAddr, parseErr := netip.ParseAddr(ipStr)
 		isAllowed := parseErr == nil && platform.IsEgressIPAllowed(parsedAddr)
-		if !isAllowed && cfg.AutoBlock && res.Score >= cfg.Threshold && s.hooks.BlockIPs != nil {
+		if hit, reason := shouldAutoBlockResult(res, cfg.Threshold); !isAllowed && cfg.AutoBlock && hit && s.hooks.BlockIPs != nil {
 			if n, blockErr := s.hooks.BlockIPs([]string{ipStr}, cfg.EvictLeases); blockErr != nil {
 				lastErr = blockErr.Error()
 				log.Printf("[risk-check] auto-block %s failed: %v", ipStr, blockErr)
 			} else {
 				res.AutoBlocked = true
 				blockedCount += n
-				log.Printf("[risk-check] auto-blocked high-risk IP %s (score=%d, threshold=%d)", ipStr, res.Score, cfg.Threshold)
+				log.Printf("[risk-check] auto-blocked IP %s (%s)", ipStr, reason)
 			}
 		}
 		s.mu.Lock()
@@ -571,6 +585,9 @@ func (s *Scanner) RunScanOnce(ctx context.Context) {
 			if checked > 0 || blockedCount > 0 {
 				persistCache()
 			}
+			if s.hooks.OnScanUpdated != nil {
+				s.hooks.OnScanUpdated()
+			}
 			return
 		}
 	}
@@ -627,6 +644,9 @@ func (s *Scanner) RunScanOnce(ctx context.Context) {
 	if checked > 0 || blockedCount > 0 {
 		persistCache()
 	}
+	if s.hooks.OnScanUpdated != nil {
+		s.hooks.OnScanUpdated()
+	}
 }
 
 // CheckIPNow performs an immediate on-demand risk check for a single IP using the
@@ -669,15 +689,19 @@ func (s *Scanner) CheckIPNow(ctx context.Context, rawIP string) (Result, error) 
 		return Result{}, err
 	}
 	if asnInfo, ok := LookupOpenASN(addr.Unmap()); ok {
-		res.Tags = MergeTags(res.Tags, asnInfo.Tags)
+		res.Tags = MergeOpenASNTags(res.Tags, asnInfo.Tags)
 		if asnInfo.IsProxy {
 			res.IsProxy = true
 		}
+		if res.CountryCode == "" && asnInfo.Country != "" {
+			res.CountryCode = asnInfo.Country
+		}
 	}
 
-	if !platform.IsEgressIPAllowed(addr.Unmap()) && cfg.AutoBlock && res.Score >= cfg.Threshold && s.hooks.BlockIPs != nil {
+	if hit, reason := shouldAutoBlockResult(res, cfg.Threshold); !platform.IsEgressIPAllowed(addr.Unmap()) && cfg.AutoBlock && hit && s.hooks.BlockIPs != nil {
 		if _, blockErr := s.hooks.BlockIPs([]string{ipStr}, cfg.EvictLeases); blockErr == nil {
 			res.AutoBlocked = true
+			log.Printf("[risk-check] auto-blocked IP %s on-demand (%s)", ipStr, reason)
 		}
 	}
 
@@ -689,5 +713,8 @@ func (s *Scanner) CheckIPNow(ctx context.Context, rawIP string) (Result, error) 
 	}
 	s.mu.Unlock()
 	_ = s.store.writeJSON(s.cachePath, snapshot)
+	if s.hooks.OnScanUpdated != nil {
+		s.hooks.OnScanUpdated()
+	}
 	return res, nil
 }

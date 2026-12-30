@@ -178,35 +178,61 @@ func (c Config) Normalize() (Config, error) {
 
 // Result represents a cached IP risk assessment.
 type Result struct {
-	IP          string   `json:"ip"`
-	Score       int      `json:"score"`
-	RiskLevel   string   `json:"risk_level"`
-	Provider    string   `json:"provider"`
-	Sources     []string `json:"sources,omitempty"`
-	IsProxy     bool     `json:"is_proxy"`
-	IPType      string   `json:"ip_type,omitempty"`
-	CountryCode string   `json:"country_code,omitempty"`
-	Tags        []string `json:"tags,omitempty"`
-	Blacklists  []string `json:"blacklists,omitempty"`
-	AutoBlocked bool     `json:"auto_blocked"`
-	CheckedAt   string   `json:"checked_at"`
+	IP            string   `json:"ip"`
+	Score         int      `json:"score"`
+	RiskLevel     string   `json:"risk_level"`
+	Provider      string   `json:"provider"`
+	Sources       []string `json:"sources,omitempty"`
+	IsProxy       bool     `json:"is_proxy"`
+	IPType        string   `json:"ip_type,omitempty"`
+	CountryCode   string   `json:"country_code,omitempty"`
+	Tags          []string `json:"tags,omitempty"`
+	Blacklists    []string `json:"blacklists,omitempty"`
+	Subscriptions []string `json:"subscriptions,omitempty"`
+	AutoBlocked   bool     `json:"auto_blocked"`
+	CheckedAt     string   `json:"checked_at"`
 }
 
-// NormalizeTags derives lightweight canonical tags ("datacenter", "residential", "proxy")
+// NormalizeTags derives lightweight canonical tags ("datacenter", "residential", "mobile", "proxy")
 // from provider metadata so all providers share one compact tag vocabulary.
 func NormalizeTags(ipType string, isProxy bool) []string {
 	lower := strings.ToLower(strings.TrimSpace(ipType))
 	var tags []string
 	switch {
-	case strings.Contains(lower, "residential") || strings.Contains(lower, "isp") || strings.Contains(lower, "mobile") || strings.Contains(lower, "fixed line"):
+	case strings.Contains(lower, "mobile") || strings.Contains(lower, "wireless") || strings.Contains(lower, "cellular"):
+		tags = append(tags, "mobile")
+	case strings.Contains(lower, "residential") || strings.Contains(lower, "isp") || strings.Contains(lower, "fixed line"):
 		tags = append(tags, "residential")
-	case strings.Contains(lower, "hosting") || strings.Contains(lower, "data center") || strings.Contains(lower, "datacenter") || strings.Contains(lower, "server") || strings.Contains(lower, "business") || strings.Contains(lower, "commercial"):
+	case strings.Contains(lower, "hosting") || strings.Contains(lower, "data center") || strings.Contains(lower, "datacenter") || strings.Contains(lower, "server") || strings.Contains(lower, "business") || strings.Contains(lower, "commercial") || strings.Contains(lower, "transit"):
 		tags = append(tags, "datacenter")
 	}
 	if isProxy || strings.Contains(lower, "vpn") || strings.Contains(lower, "proxy") || strings.Contains(lower, "tor") || strings.Contains(lower, "compromised") {
 		tags = append(tags, "proxy")
 	}
 	return tags
+}
+
+// MergeOpenASNTags merges coarse OpenASN tags onto online provider tags without
+// letting OpenASN's heuristic "residential"/"mobile" override an online "datacenter" verdict.
+func MergeOpenASNTags(onlineTags, asnTags []string) []string {
+	onlineIsDC := false
+	for _, t := range onlineTags {
+		if t == "datacenter" {
+			onlineIsDC = true
+			break
+		}
+	}
+	if !onlineIsDC {
+		return MergeTags(onlineTags, asnTags)
+	}
+	filtered := make([]string, 0, len(asnTags))
+	for _, t := range asnTags {
+		if t == "residential" || t == "mobile" {
+			continue
+		}
+		filtered = append(filtered, t)
+	}
+	return MergeTags(onlineTags, filtered)
 }
 
 // Status summarizes the scanner's live state.

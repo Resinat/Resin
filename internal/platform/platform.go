@@ -157,6 +157,11 @@ func (p *Platform) evaluateNode(
 		}
 	}
 
+	// 4.1 Residential/home-broadband platform filter (e.g. hk_home, us_home).
+	if IsResidentialPlatformName(p.Name) && !IsEgressIPQualifiedResidential(egressIP) {
+		return false
+	}
+
 	// 5. Has at least one latency record.
 	if !entry.HasLatency() {
 		return false

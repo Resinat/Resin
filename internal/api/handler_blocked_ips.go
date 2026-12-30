@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Resinat/Resin/internal/platform"
 	"github.com/Resinat/Resin/internal/riskcheck"
 	"github.com/Resinat/Resin/internal/service"
 )
@@ -341,6 +342,25 @@ func HandleRefreshOpenASNNow(cp *service.ControlPlaneService) http.HandlerFunc {
 	}
 }
 
+// HandleGetResidentialASNStatus handles GET /api/v1/risk-check/residential-asn/status.
+func HandleGetResidentialASNStatus(cp *service.ControlPlaneService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		WriteJSON(w, http.StatusOK, cp.GetResidentialASNStatus())
+	}
+}
+
+// HandleRefreshResidentialASNNow handles POST /api/v1/risk-check/residential-asn/actions/update-now.
+func HandleRefreshResidentialASNNow(cp *service.ControlPlaneService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		status, err := cp.RefreshResidentialASNNow(r.Context())
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, status)
+	}
+}
+
 // HandleListRiskCheckResults handles GET /api/v1/risk-check/results.
 func HandleListRiskCheckResults(cp *service.ControlPlaneService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -354,5 +374,46 @@ func HandleListRiskCheckResults(cp *service.ControlPlaneService) http.HandlerFun
 			"items": items,
 			"total": len(items),
 		})
+	}
+}
+
+// HandleGetResidentialPlatformsConfig handles GET /api/v1/residential-platforms/config.
+func HandleGetResidentialPlatformsConfig(cp *service.ControlPlaneService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		resp, err := cp.GetResidentialPlatformsConfig()
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, resp)
+	}
+}
+
+// HandleUpdateResidentialPlatformsConfig handles PUT /api/v1/residential-platforms/config.
+func HandleUpdateResidentialPlatformsConfig(cp *service.ControlPlaneService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body platform.ResidentialConfig
+		if err := DecodeBody(r, &body); err != nil {
+			writeDecodeBodyError(w, err)
+			return
+		}
+		resp, err := cp.UpdateResidentialPlatformsConfig(body)
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, resp)
+	}
+}
+
+// HandleSyncResidentialPlatformsNow handles POST /api/v1/residential-platforms/actions/sync-now.
+func HandleSyncResidentialPlatformsNow(cp *service.ControlPlaneService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		resp, err := cp.SyncResidentialPlatforms()
+		if err != nil {
+			writeServiceError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, resp)
 	}
 }

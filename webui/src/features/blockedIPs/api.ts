@@ -13,6 +13,9 @@ import type {
   RiskCheckResultsResponse,
   BlocklistsStatus,
   OpenASNStatus,
+  ResidentialASNStatus,
+  ResidentialConfig,
+  ResidentialPlatformsResponse,
 } from "./types";
 
 const basePath = "/api/v1/blocked-ips";
@@ -20,6 +23,7 @@ const blacklistStatusPath = "/api/v1/blacklist/status";
 const allowedBasePath = "/api/v1/allowed-ips";
 const regionsBasePath = "/api/v1/blocked-regions";
 const riskCheckBasePath = "/api/v1/risk-check";
+const residentialBasePath = "/api/v1/residential-platforms";
 
 export async function getBlacklistStatus(): Promise<BlacklistStatusResponse> {
   return apiRequest<BlacklistStatusResponse>(blacklistStatusPath);
@@ -185,8 +189,37 @@ export async function refreshOpenASNNow(): Promise<OpenASNStatus> {
   });
 }
 
+export async function getResidentialASNStatus(): Promise<ResidentialASNStatus> {
+  return apiRequest<ResidentialASNStatus>(`${riskCheckBasePath}/residential-asn/status`);
+}
+
+export async function refreshResidentialASNNow(): Promise<ResidentialASNStatus> {
+  return apiRequest<ResidentialASNStatus>(`${riskCheckBasePath}/residential-asn/actions/update-now`, {
+    method: "POST",
+  });
+}
+
 export async function listRiskCheckResults(highOnly = true): Promise<RiskCheckResult[]> {
   const query = highOnly ? "?high_only=true" : "";
   const data = await apiRequest<RiskCheckResultsResponse>(`${riskCheckBasePath}/results${query}`);
   return Array.isArray(data.items) ? data.items : [];
+}
+
+export async function getResidentialPlatformsConfig(): Promise<ResidentialPlatformsResponse> {
+  return apiRequest<ResidentialPlatformsResponse>(`${residentialBasePath}/config`);
+}
+
+export async function updateResidentialPlatformsConfig(
+  config: ResidentialConfig,
+): Promise<ResidentialPlatformsResponse> {
+  return apiRequest<ResidentialPlatformsResponse>(`${residentialBasePath}/config`, {
+    method: "PUT",
+    body: config,
+  });
+}
+
+export async function syncResidentialPlatformsNow(): Promise<ResidentialPlatformsResponse> {
+  return apiRequest<ResidentialPlatformsResponse>(`${residentialBasePath}/actions/sync-now`, {
+    method: "POST",
+  });
 }

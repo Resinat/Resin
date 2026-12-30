@@ -11,7 +11,14 @@ import { useI18n } from "../../i18n";
 import { formatApiErrorMessage } from "../../lib/error-message";
 import { formatDateTime } from "../../lib/time";
 import { getRegionName } from "../nodes/regions";
-import { getBlocklistsStatus, getOpenASNStatus, refreshBlocklistsNow, refreshOpenASNNow } from "../blockedIPs/api";
+import {
+  getBlocklistsStatus,
+  getOpenASNStatus,
+  getResidentialASNStatus,
+  refreshBlocklistsNow,
+  refreshOpenASNNow,
+  refreshResidentialASNNow,
+} from "../blockedIPs/api";
 import { getGeoIPStatus, lookupIP, updateGeoIPNow } from "./api";
 import type { GeoIPLookupResult } from "./types";
 
@@ -68,6 +75,23 @@ export function GeoIPPage() {
     onSuccess: async () => {
       await openASNQuery.refetch();
       showToast("success", t("OpenASN 离线分类库更新完成"));
+    },
+    onError: (error) => {
+      showToast("error", formatApiErrorMessage(error, t));
+    },
+  });
+
+  const resASNQuery = useQuery({
+    queryKey: ["risk-residential-asn-status"],
+    queryFn: getResidentialASNStatus,
+    refetchInterval: 60_000,
+  });
+
+  const updateResASNMutation = useMutation({
+    mutationFn: refreshResidentialASNNow,
+    onSuccess: async () => {
+      await resASNQuery.refetch();
+      showToast("success", t("家宽 ASN 白名单库更新完成"));
     },
     onError: (error) => {
       showToast("error", formatApiErrorMessage(error, t));
@@ -440,6 +464,87 @@ export function GeoIPPage() {
             >
               <ArrowDownToLine size={14} className={updateOpenASNMutation.isPending ? "spin" : undefined} />
               {updateOpenASNMutation.isPending ? t("更新中...") : t("立即更新")}
+            </Button>
+          </div>
+        </Card>
+      </Card>
+
+      <Card
+        className="platform-cards-container platform-directory-card"
+        style={{ display: "flex", flexDirection: "column", gap: "1rem", marginTop: "1rem" }}
+      >
+        <div className="list-card-header">
+          <div>
+            <h3>{t("家宽 ASN 白名单库")}</h3>
+            <p>
+              {t("自动拉取开源 residential-asn-dataset（剔除卫星与云机房）并与内置精选家宽 ASN 合并，每日自动更新并落盘缓存。")}
+            </p>
+          </div>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void resASNQuery.refetch()}
+            disabled={resASNQuery.isFetching}
+          >
+            <RefreshCw size={16} className={resASNQuery.isFetching ? "spin" : undefined} />
+            {t("刷新")}
+          </Button>
+        </div>
+
+        <Card className="geoip-status-card">
+          <div className="detail-header">
+            <div>
+              <h3>{t("家宽 ASN 库状态")}</h3>
+              <p>{t("用于家宽判断与 OpenASN 精准核验")}</p>
+            </div>
+            <Database size={16} />
+          </div>
+
+          {resASNQuery.data?.last_error ? (
+            <div className="callout callout-error">
+              <AlertTriangle size={14} />
+              <span>{resASNQuery.data.last_error}</span>
+            </div>
+          ) : null}
+
+          <div className="geoip-status-grid">
+            <div className="geoip-kv">
+              <span>{t("库更新时间")}</span>
+              <p>{resASNQuery.data?.refreshed_at ? formatDateTime(resASNQuery.data.refreshed_at) : t("内置基线")}</p>
+            </div>
+            <div className="geoip-kv">
+              <span>{t("下次计划更新")}</span>
+              <p>
+                {resASNQuery.data?.next_scheduled_update
+                  ? formatDateTime(resASNQuery.data.next_scheduled_update)
+                  : "-"}
+              </p>
+            </div>
+            <div className="geoip-kv">
+              <span>{t("覆盖规模")}</span>
+              <p>
+                {resASNQuery.data?.country_count ?? 0} {t("国")} ·{" "}
+                {(resASNQuery.data?.asn_count ?? 0).toLocaleString()} ASN
+              </p>
+            </div>
+            <div className="geoip-kv">
+              <span>{t("数据来源")}</span>
+              <p>{resASNQuery.data?.source || "-"}</p>
+            </div>
+          </div>
+
+          <div className="geoip-actions">
+            <Badge variant={statusVariant(Boolean(resASNQuery.data?.loaded))}>
+              {resASNQuery.data?.loaded ? t("白名单库已加载") : t("尚未加载")}
+            </Badge>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => void updateResASNMutation.mutateAsync()}
+              disabled={updateResASNMutation.isPending}
+            >
+              <ArrowDownToLine size={14} className={updateResASNMutation.isPending ? "spin" : undefined} />
+              {updateResASNMutation.isPending ? t("更新中...") : t("立即更新")}
             </Button>
           </div>
         </Card>

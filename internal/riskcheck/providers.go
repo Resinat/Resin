@@ -714,6 +714,8 @@ func (p *bothProvider) CheckWithKeys(ctx context.Context, client *http.Client, i
 		err error
 	}
 	outcomes := make([]outcome, len(specs))
+	var ipAPIComInfo ipAPIComResult
+	var ipAPIComOK bool
 	var wg sync.WaitGroup
 	for i, spec := range specs {
 		wg.Add(1)
@@ -728,6 +730,15 @@ func (p *bothProvider) CheckWithKeys(ctx context.Context, client *http.Client, i
 			outcomes[idx] = outcome{id: sp.id, res: r, err: err}
 		}(i, spec)
 	}
+	// Run free ip-api.com lookup concurrently for hosting/proxy/mobile/ASN confirmation.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if info, err := fetchIPAPICom(ctx, client, ip); err == nil {
+			ipAPIComInfo = info
+			ipAPIComOK = true
+		}
+	}()
 	wg.Wait()
 
 	var okResults []Result
@@ -777,7 +788,98 @@ func (p *bothProvider) CheckWithKeys(ctx context.Context, client *http.Client, i
 	} else {
 		merged.IsProxy = proxyVotes > 0 && merged.Score >= 50 || strongProxy
 	}
+
+	// Enrich with ip-api.com hosting/proxy/mobile/curated-ASN verdict (like ur_pin.py).
+	if ipAPIComOK {
+		merged.Sources = append(merged.Sources, "ip-api")
+		if merged.CountryCode == "" && ipAPIComInfo.CountryCode != "" {
+			merged.CountryCode = ipAPIComInfo.CountryCode
+		}
+		if ipAPIComInfo.Hosting {
+			merged.IPType = "hosting"
+			merged.Tags = MergeTags([]string{"datacenter"}, merged.Tags)
+		}
+		if ipAPIComInfo.Proxy {
+			merged.IsProxy = true
+			merged.Tags = MergeTags(merged.Tags, []string{"proxy"})
+			if merged.Score < 50 {
+				merged.Score = 50
+				merged.RiskLevel = scoreToLevel(merged.Score)
+			}
+		}
+		if !ipAPIComInfo.Hosting && !ipAPIComInfo.Proxy {
+			if ipAPIComInfo.Mobile {
+				if merged.IPType == "" {
+					merged.IPType = "mobile"
+				}
+				merged.Tags = MergeTags(merged.Tags, []string{"mobile"})
+			} else if asnNum := ParseASNNumber(ipAPIComInfo.AS); IsCuratedResidentialASN(ipAPIComInfo.CountryCode, asnNum) {
+				if merged.IPType == "" {
+					merged.IPType = "residential"
+				}
+				merged.Tags = MergeTags(merged.Tags, []string{"residential"})
+			}
+		}
+	}
 	return merged, nil
+}
+
+type ipAPIComResult struct {
+	CountryCode string
+	ISP         string
+	Org         string
+	AS          string
+	Hosting     bool
+	Proxy       bool
+	Mobile      bool
+}
+
+func fetchIPAPICom(ctx context.Context, client *http.Client, ip string) (ipAPIComResult, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	endpoint := fmt.Sprintf("http://ip-api.com/json/%s?fields=status,countryCode,isp,org,as,hosting,proxy,mobile", url.PathEscape(ip))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return ipAPIComResult{}, err
+	}
+	req.Header.Set("User-Agent", "Resin-RiskCheck/1.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return ipAPIComResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ipAPIComResult{}, fmt.Errorf("ip-api.com http %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+	if err != nil {
+		return ipAPIComResult{}, err
+	}
+	var payload struct {
+		Status      string `json:"status"`
+		CountryCode string `json:"countryCode"`
+		ISP         string `json:"isp"`
+		Org         string `json:"org"`
+		AS          string `json:"as"`
+		Hosting     bool   `json:"hosting"`
+		Proxy       bool   `json:"proxy"`
+		Mobile      bool   `json:"mobile"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return ipAPIComResult{}, err
+	}
+	if payload.Status != "success" {
+		return ipAPIComResult{}, fmt.Errorf("ip-api.com status=%s", payload.Status)
+	}
+	return ipAPIComResult{
+		CountryCode: strings.ToLower(strings.TrimSpace(payload.CountryCode)),
+		ISP:         strings.TrimSpace(payload.ISP),
+		Org:         strings.TrimSpace(payload.Org),
+		AS:          strings.TrimSpace(payload.AS),
+		Hosting:     payload.Hosting,
+		Proxy:       payload.Proxy,
+		Mobile:      payload.Mobile,
+	}, nil
 }
 
 // --- Built-in Provider 4: AbuseIPDB (optional API key) ---

@@ -3,6 +3,8 @@ package riskcheck
 import (
 	"errors"
 	"testing"
+
+	"github.com/Resinat/Resin/internal/platform"
 )
 
 func TestConfigNormalize(t *testing.T) {
@@ -136,5 +138,44 @@ func TestSplitAPIKeysAndRotation(t *testing.T) {
 	}
 	if len(tried) != 2 {
 		t.Fatalf("expected 2 attempts, got %v", tried)
+	}
+}
+
+func TestCuratedResidentialASNDataset(t *testing.T) {
+	if ParseASNNumber("AS5065 Bunny Communications") != 5065 {
+		t.Fatalf("failed to parse AS5065")
+	}
+	// Known datacenter/VPS ASNs in JP must NOT be in curated residential dataset.
+	if IsCuratedResidentialASN("jp", 5065) {
+		t.Fatalf("AS5065 (Bunny) should not be curated residential in jp")
+	}
+	if IsCuratedResidentialASN("jp", 3258) {
+		t.Fatalf("AS3258 (xTom) should not be curated residential in jp")
+	}
+	// Known real residential ISP ASN (e.g. AS10279 in US) must be present.
+	if !HasCuratedResidentialCountry("us") || !IsCuratedResidentialASN("us", 10279) {
+		t.Fatalf("expected AS10279 to be in curated residential dataset for us")
+	}
+}
+
+func TestShouldAutoBlockResultByRegion(t *testing.T) {
+	prev := platform.ListBlockedRegions()
+	defer func() {
+		_, _ = platform.ReplaceBlockedRegions(prev)
+	}()
+	if _, err := platform.ReplaceBlockedRegions([]string{"ru", "ir"}); err != nil {
+		t.Fatalf("ReplaceBlockedRegions: %v", err)
+	}
+
+	// Score is 0, but country is in global region blocklist -> must auto-block!
+	hit, reason := shouldAutoBlockResult(Result{IP: "1.2.3.4", Score: 0, CountryCode: "ru"}, 75)
+	if !hit || reason == "" {
+		t.Fatalf("expected blocked region 'ru' to trigger auto-block, got hit=%v reason=%q", hit, reason)
+	}
+
+	// Non-blocked country with low score -> must not auto-block.
+	hit2, _ := shouldAutoBlockResult(Result{IP: "1.2.3.5", Score: 10, CountryCode: "us"}, 75)
+	if hit2 {
+		t.Fatalf("expected clean 'us' IP not to auto-block")
 	}
 }

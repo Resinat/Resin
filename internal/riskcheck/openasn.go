@@ -22,6 +22,8 @@ const openASNMMDBURL = "https://github.com/openasn/openasn/releases/download/lat
 
 // OpenASNInfo holds the core-v1 classification returned by openasn.mmdb.
 type OpenASNInfo struct {
+	ASN     uint32
+	Country string
 	Verdict string
 	Org     string
 	Tags    []string
@@ -38,6 +40,8 @@ type OpenASNStatus struct {
 }
 
 type openASNRecord struct {
+	ASN         uint32 `maxminddb:"asn"`
+	Country     string `maxminddb:"country"`
 	CoreVerdict string `maxminddb:"core_verdict"`
 	ASOrg       string `maxminddb:"as_org"`
 	VPNRange    bool   `maxminddb:"vpn_range"`
@@ -124,8 +128,24 @@ func (e *openASNEngine) lookup(ip netip.Addr) (OpenASNInfo, bool) {
 	if verdict == "" || verdict == "unknown" {
 		return OpenASNInfo{}, false
 	}
+	cc := strings.ToLower(strings.TrimSpace(rec.Country))
 	tags, isProxy := mapOpenASNVerdictToTags(verdict, rec.VPNRange || rec.VPNProvider)
+	// For countries covered by the curated residential ASN dataset (33 countries, ~1,390 vetted ISPs),
+	// drop OpenASN's coarse "residential" tag if the ASN is not in the vetted dataset (e.g. xTom AS3258, Bunny AS5065).
+	if rec.ASN > 0 && HasCuratedResidentialCountry(cc) {
+		if verdict == "residential_isp" && !IsCuratedResidentialASN(cc, rec.ASN) {
+			filtered := make([]string, 0, len(tags))
+			for _, t := range tags {
+				if t != "residential" {
+					filtered = append(filtered, t)
+				}
+			}
+			tags = filtered
+		}
+	}
 	return OpenASNInfo{
+		ASN:     rec.ASN,
+		Country: cc,
 		Verdict: verdict,
 		Org:     strings.TrimSpace(rec.ASOrg),
 		Tags:    tags,

@@ -28,6 +28,7 @@ import {
   deleteAllowedIP,
   deleteBlockedIP,
   getBlacklistStatus,
+  getResidentialPlatformsConfig,
   getRiskCheckConfig,
   listAllowedIPs,
   listBlockedIPs,
@@ -36,10 +37,18 @@ import {
   replaceBlockedIPs,
   replaceBlockedRegions,
   setBlacklistStatus,
+  syncResidentialPlatformsNow,
   triggerRiskCheckScan,
+  updateResidentialPlatformsConfig,
   updateRiskCheckConfig,
 } from "./api";
-import type { BlockedIPItem, BlockedRegionItem, RiskCheckConfig, RiskCheckResult } from "./types";
+import type {
+  BlockedIPItem,
+  BlockedRegionItem,
+  ResidentialConfig,
+  RiskCheckConfig,
+  RiskCheckResult,
+} from "./types";
 
 const EMPTY_ITEMS: BlockedIPItem[] = [];
 const EMPTY_REGIONS: BlockedRegionItem[] = [];
@@ -63,6 +72,15 @@ const DEFAULT_RISK_CONFIG: RiskCheckConfig = {
   max_cache_entries: 5000,
   ip_lookup_site: "ipfinal",
   ip_lookup_custom_url: "",
+};
+
+const DEFAULT_RESIDENTIAL_CONFIG: ResidentialConfig = {
+  enabled: false,
+  suffix: "_home",
+  include_mobile: true,
+  max_risk_score: 25,
+  exclude_proxy: true,
+  extra_regions: [],
 };
 
 function countAPIKeys(raw?: string): number {
@@ -104,6 +122,14 @@ export function BlockedIPsPage() {
   const [riskDirty, setRiskDirty] = useState(false);
   const [riskHighOnly, setRiskHighOnly] = useState(true);
   const [riskSearch, setRiskSearch] = useState("");
+  const [riskTagFilter, setRiskTagFilter] = useState<"all" | "home_all" | "residential" | "mobile" | "datacenter" | "proxy">("all");
+  const [riskRegionFilter, setRiskRegionFilter] = useState("");
+  const [riskSubFilter, setRiskSubFilter] = useState("");
+  const [riskSortBy, setRiskSortBy] = useState<"score_desc" | "score_asc" | "checked_desc">("score_desc");
+
+  const [resForm, setResForm] = useState<ResidentialConfig>(DEFAULT_RESIDENTIAL_CONFIG);
+  const [resMaxScoreDraft, setResMaxScoreDraft] = useState(String(DEFAULT_RESIDENTIAL_CONFIG.max_risk_score));
+  const [resDirty, setResDirty] = useState(false);
 
   const [ipPage, setIpPage] = useState(0);
   const [ipPageSize, setIpPageSize] = useState<number>(10);
@@ -206,6 +232,12 @@ export function BlockedIPsPage() {
     refetchInterval: () => (riskConfigQuery.data?.status?.running ? 5_000 : 15_000),
   });
 
+  const residentialQuery = useQuery({
+    queryKey: ["residential-platforms-config"],
+    queryFn: () => getResidentialPlatformsConfig(),
+    refetchInterval: 30_000,
+  });
+
   const platformsQuery = useQuery({
     queryKey: ["platforms", "risk-check-proxy-options"],
     queryFn: () => listPlatforms({ limit: 200, offset: 0 }),
@@ -242,18 +274,93 @@ export function BlockedIPsPage() {
     [allowedItems, safeAllowedPage, allowedPageSize],
   );
 
+  const riskRegionOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of riskResults) {
+      const code = (item.country_code || "").toLowerCase().trim();
+      if (!code) continue;
+      counts.set(code, (counts.get(code) ?? 0) + 1);
+    }
+    const opts = Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([code, count]) => {
+        const upper = code.toUpperCase();
+        const flag =
+          upper.length === 2 && /^[A-Z]{2}$/.test(upper)
+            ? String.fromCodePoint(...[...upper].map((c) => c.charCodeAt(0) + 127397)) + " "
+            : "";
+        const name = getRegionName(code);
+        return {
+          value: code,
+          label: `${flag}${name} (${count})`,
+          keywords: `${code} ${name}`,
+        };
+      });
+    return [{ value: "", label: t("全部国家/地区") }, ...opts];
+  }, [riskResults, t]);
+
+  const riskSubOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of riskResults) {
+      for (const sub of item.subscriptions ?? []) {
+        counts.set(sub, (counts.get(sub) ?? 0) + 1);
+      }
+    }
+    const opts = Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([sub, count]) => ({
+        value: sub,
+        label: `${sub} (${count})`,
+        keywords: sub,
+      }));
+    return [{ value: "", label: t("全部订阅") }, ...opts];
+  }, [riskResults, t]);
+
   const filteredRiskResults = useMemo(() => {
     const q = riskSearch.trim().toLowerCase();
-    if (!q) {
-      return riskResults;
-    }
-    return riskResults.filter((item) => {
+    const list = riskResults.filter((item) => {
+      if (riskTagFilter !== "all") {
+        const tags = item.tags ?? [];
+        if (riskTagFilter === "home_all") {
+          if (!tags.includes("residential") && !tags.includes("mobile")) return false;
+        } else if (riskTagFilter === "proxy") {
+          if (!item.is_proxy && !tags.includes("proxy")) return false;
+        } else if (!tags.includes(riskTagFilter)) {
+          return false;
+        }
+      }
+      if (riskRegionFilter && (item.country_code || "").toLowerCase() !== riskRegionFilter) {
+        return false;
+      }
+      if (riskSubFilter && !(item.subscriptions ?? []).includes(riskSubFilter)) {
+        return false;
+      }
+      if (!q) {
+        return true;
+      }
       if (item.ip.toLowerCase().includes(q)) return true;
       if ((item.country_code || "").toLowerCase().includes(q)) return true;
       if ((item.blacklists ?? []).some((b) => b.toLowerCase().includes(q))) return true;
+      if ((item.subscriptions ?? []).some((s) => s.toLowerCase().includes(q))) return true;
       return false;
     });
-  }, [riskResults, riskSearch]);
+
+    const sorted = [...list];
+    sorted.sort((a, b) => {
+      if (riskSortBy === "score_asc") {
+        if (a.score !== b.score) return a.score - b.score;
+        return a.ip.localeCompare(b.ip);
+      }
+      if (riskSortBy === "checked_desc") {
+        const cmp = (b.checked_at || "").localeCompare(a.checked_at || "");
+        if (cmp !== 0) return cmp;
+        return b.score - a.score;
+      }
+      if (a.score !== b.score) return b.score - a.score;
+      return a.ip.localeCompare(b.ip);
+    });
+    return sorted;
+  }, [riskResults, riskSearch, riskTagFilter, riskRegionFilter, riskSubFilter, riskSortBy]);
 
   const riskTotalPages = Math.max(1, Math.ceil(filteredRiskResults.length / riskPageSize));
   const safeRiskPage = Math.min(riskPage, riskTotalPages - 1);
@@ -288,6 +395,18 @@ export function BlockedIPsPage() {
     }
   }, [riskConfigQuery.data, riskDirty]);
 
+  useEffect(() => {
+    if (!resDirty && residentialQuery.data?.config) {
+      const cfg = residentialQuery.data.config;
+      setResForm({
+        ...DEFAULT_RESIDENTIAL_CONFIG,
+        ...cfg,
+        extra_regions: cfg.extra_regions ?? [],
+      });
+      setResMaxScoreDraft(String(cfg.max_risk_score));
+    }
+  }, [residentialQuery.data, resDirty]);
+
   const invalidateAll = useCallback(async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["blocked-ips"] }),
@@ -295,10 +414,51 @@ export function BlockedIPsPage() {
       queryClient.invalidateQueries({ queryKey: ["blocked-regions"] }),
       queryClient.invalidateQueries({ queryKey: ["risk-check-config"] }),
       queryClient.invalidateQueries({ queryKey: ["risk-check-results"] }),
+      queryClient.invalidateQueries({ queryKey: ["residential-platforms-config"] }),
       queryClient.invalidateQueries({ queryKey: ["platforms"] }),
       queryClient.invalidateQueries({ queryKey: ["nodes"] }),
     ]);
   }, [queryClient]);
+
+  const saveResidentialMutation = useMutation({
+    mutationFn: async () => {
+      const parsedMax = Number.parseInt(resMaxScoreDraft.trim(), 10);
+      return updateResidentialPlatformsConfig({
+        ...resForm,
+        suffix: resForm.suffix.trim() || "_home",
+        max_risk_score: Number.isFinite(parsedMax) ? Math.min(100, Math.max(0, parsedMax)) : 25,
+      });
+    },
+    onSuccess: async (resp) => {
+      setResDirty(false);
+      setResForm({ ...DEFAULT_RESIDENTIAL_CONFIG, ...resp.config, extra_regions: resp.config.extra_regions ?? [] });
+      setResMaxScoreDraft(String(resp.config.max_risk_score));
+      await invalidateAll();
+      const createdMsg = resp.created?.length ? t("（新建 {{list}}）", { list: resp.created.join(", ") }) : "";
+      showToast("success", t("自动家宽配置已保存并同步") + createdMsg);
+    },
+    onError: (error) => {
+      showToast("error", formatApiErrorMessage(error, t));
+    },
+  });
+
+  const syncResidentialMutation = useMutation({
+    mutationFn: async () => syncResidentialPlatformsNow(),
+    onSuccess: async (resp) => {
+      await invalidateAll();
+      showToast(
+        "success",
+        t("家宽平台已同步：共 {{count}} 个平台，新建 {{created}} 个，清理失效租约 {{evicted}} 条", {
+          count: resp.platforms.length,
+          created: resp.created?.length ?? 0,
+          evicted: resp.evicted_leases ?? 0,
+        }),
+      );
+    },
+    onError: (error) => {
+      showToast("error", formatApiErrorMessage(error, t));
+    },
+  });
 
   const saveRiskMutation = useMutation({
     mutationFn: async () => {
@@ -776,6 +936,30 @@ export function BlockedIPsPage() {
           return <span className="muted">{info.getValue()}</span>;
         },
       }),
+      columnHelper.display({
+        id: "risk-subscriptions",
+        header: () => t("所属订阅"),
+        cell: (info) => {
+          const subs = info.row.original.subscriptions ?? [];
+          if (subs.length === 0) {
+            return <span className="muted">-</span>;
+          }
+          return (
+            <div style={{ display: "inline-flex", gap: 4, flexWrap: "wrap", maxWidth: 220 }}>
+              {subs.slice(0, 2).map((sub) => (
+                <Badge key={sub} variant="neutral">
+                  {sub}
+                </Badge>
+              ))}
+              {subs.length > 2 ? (
+                <Badge variant="neutral" title={subs.join(", ")}>
+                  +{subs.length - 2}
+                </Badge>
+              ) : null}
+            </div>
+          );
+        },
+      }),
       columnHelper.accessor("auto_blocked", {
         header: () => t("状态"),
         cell: (info) => {
@@ -783,11 +967,13 @@ export function BlockedIPsPage() {
           if (allowedSet.has(row.ip)) {
             return <Badge variant="success">{t("已加白")}</Badge>;
           }
-          return (
-            <Badge variant={info.getValue() ? "danger" : "neutral"}>
-              {info.getValue() ? t("已自动拉黑") : t("仅观察")}
-            </Badge>
-          );
+          if (info.getValue()) {
+            return <Badge variant="danger">{t("已自动拉黑")}</Badge>;
+          }
+          if (row.score >= riskForm.threshold) {
+            return <Badge variant="warning">{t("高风险未拉黑")}</Badge>;
+          }
+          return <Badge variant="success">{t("正常")}</Badge>;
         },
       }),
       columnHelper.display({
@@ -1585,9 +1771,47 @@ export function BlockedIPsPage() {
         })() : null}
 
         {riskStatus ? (
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, fontSize: 13 }}>
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-              <div style={{ position: "relative", minWidth: 200, flex: "0 1 260px" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10, fontSize: 13 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                <span className="muted">
+                  {t("已缓存 {{cached}} 个 IP · 高风险 {{high}} 个 · 当前命中 {{shown}} 个", {
+                    cached: riskStatus.cached_count,
+                    high: riskStatus.high_risk_count,
+                    shown: filteredRiskResults.length,
+                  })}
+                </span>
+                <label className="subscription-switch-label" style={{ gap: 6 }}>
+                  <Switch
+                    checked={riskHighOnly}
+                    onChange={(e) => {
+                      setRiskHighOnly(e.target.checked);
+                      setRiskPage(0);
+                    }}
+                  />
+                  <span>{t("仅看高风险")}</span>
+                </label>
+              </div>
+              {riskStatus.last_scan_at ? (
+                <span className="muted">
+                  {t("最近扫描：{{time}}（新测 {{checked}}，自动拉黑 {{blocked}}）", {
+                    time: formatRelativeTime(riskStatus.last_scan_at),
+                    checked: riskStatus.last_scan_checked,
+                    blocked: riskStatus.last_scan_blocked,
+                  })}
+                </span>
+              ) : null}
+            </div>
+
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
+                gap: 8,
+                alignItems: "center",
+              }}
+            >
+              <div style={{ position: "relative" }}>
                 <Search
                   size={14}
                   style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", opacity: 0.55, pointerEvents: "none" }}
@@ -1599,35 +1823,69 @@ export function BlockedIPsPage() {
                     setRiskSearch(e.target.value);
                     setRiskPage(0);
                   }}
-                  placeholder={t("搜索扫描结果 IP / 地区 / 黑名单")}
+                  placeholder={t("搜索 IP / 地区 / 黑名单 / 订阅")}
                 />
               </div>
-              <span className="muted">
-                {t("已缓存 {{cached}} 个 IP · 高风险 {{high}} 个", {
-                  cached: riskStatus.cached_count,
-                  high: riskStatus.high_risk_count,
-                })}
-              </span>
-              <label className="subscription-switch-label" style={{ gap: 6 }}>
-                <Switch
-                  checked={riskHighOnly}
-                  onChange={(e) => {
-                    setRiskHighOnly(e.target.checked);
-                    setRiskPage(0);
-                  }}
-                />
-                <span>{t("仅看高风险")}</span>
-              </label>
+
+              <Select
+                aria-label={t("按类型筛选")}
+                value={riskTagFilter}
+                onChange={(e) => {
+                  const next = e.target.value as typeof riskTagFilter;
+                  setRiskTagFilter(next);
+                  if (next === "home_all" || next === "residential" || next === "mobile") {
+                    setRiskHighOnly(false);
+                  }
+                  setRiskPage(0);
+                }}
+              >
+                <option value="all">{t("全部类型")}</option>
+                <option value="home_all">{t("家宽（住宅 + 移动）")}</option>
+                <option value="residential">{t("仅住宅 (residential)")}</option>
+                <option value="mobile">{t("仅移动 (mobile)")}</option>
+                <option value="datacenter">{t("机房 (datacenter)")}</option>
+                <option value="proxy">{t("代理标记 (proxy)")}</option>
+              </Select>
+
+              <SearchableSelect
+                value={riskRegionFilter}
+                options={riskRegionOptions}
+                placeholder={t("全部国家/地区")}
+                searchPlaceholder={t("搜索国家或代码...")}
+                onChange={(val) => {
+                  setRiskRegionFilter(val);
+                  setRiskPage(0);
+                }}
+              />
+
+              <SearchableSelect
+                value={riskSubFilter}
+                options={riskSubOptions}
+                placeholder={t("全部订阅")}
+                searchPlaceholder={t("搜索订阅名称...")}
+                onChange={(val) => {
+                  setRiskSubFilter(val);
+                  setRiskPage(0);
+                }}
+              />
+
+              <Select
+                aria-label={t("排序方式")}
+                value={riskSortBy}
+                onChange={(e) => {
+                  const next = e.target.value as typeof riskSortBy;
+                  setRiskSortBy(next);
+                  if (next === "score_asc") {
+                    setRiskHighOnly(false);
+                  }
+                  setRiskPage(0);
+                }}
+              >
+                <option value="score_desc">{t("风险分：从高到低")}</option>
+                <option value="score_asc">{t("风险分：从低到高（纯净优先）")}</option>
+                <option value="checked_desc">{t("最近检测优先")}</option>
+              </Select>
             </div>
-            {riskStatus.last_scan_at ? (
-              <span className="muted">
-                {t("最近扫描：{{time}}（新测 {{checked}}，自动拉黑 {{blocked}}）", {
-                  time: formatRelativeTime(riskStatus.last_scan_at),
-                  checked: riskStatus.last_scan_checked,
-                  blocked: riskStatus.last_scan_blocked,
-                })}
-              </span>
-            ) : null}
           </div>
         ) : null}
 
@@ -1650,8 +1908,230 @@ export function BlockedIPsPage() {
         ) : (
           <div className="empty-state">
             <Sparkles size={16} />
-            <p>{t("暂无高风险 IP 检测记录")}</p>
+            <p>{t("暂无符合条件的检测记录")}</p>
           </div>
+        )}
+      </Card>
+
+      {/* 卡片四：自动家宽平台筛选 (*_home) */}
+      <Card
+        className="platform-cards-container platform-directory-card"
+        style={{ display: "flex", flexDirection: "column", gap: "1rem" }}
+      >
+        <div className="list-card-header">
+          <div>
+            <h3 style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              {t("自动家宽平台筛选")}
+              <Badge variant={resForm.enabled ? "success" : "neutral"}>
+                {resForm.enabled ? t("自动建平台已开启") : t("仅过滤已有 {{suffix}}", { suffix: resForm.suffix || "_home" })}
+              </Badge>
+            </h3>
+            <p>
+              {t("自动为已有单国家平台（如 hk / us / jp）及额外指定国家生成 <国家>{{suffix}} 平台，仅路由住宅/家宽节点，风险升高或失效时自动淘汰并清理旧租约。", {
+                suffix: resForm.suffix || "_home",
+              })}
+            </p>
+          </div>
+          <div className="detail-actions">
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={syncResidentialMutation.isPending}
+              onClick={() => syncResidentialMutation.mutate()}
+            >
+              <RefreshCw size={14} className={syncResidentialMutation.isPending ? "spin" : undefined} />
+              {syncResidentialMutation.isPending ? t("同步中...") : t("立即同步")}
+            </Button>
+          </div>
+        </div>
+
+        <form
+          className="form-grid platform-config-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            saveResidentialMutation.mutate();
+          }}
+        >
+          <div className="field-group">
+            <label className="field-label" htmlFor="res-suffix">
+              {t("家宽平台命名后缀")}
+            </label>
+            <Input
+              id="res-suffix"
+              value={resForm.suffix}
+              placeholder="_home"
+              onChange={(e) => {
+                setResDirty(true);
+                setResForm((prev) => ({ ...prev, suffix: e.target.value }));
+              }}
+            />
+            <p className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+              {t("按「国家代码 + 后缀」命名（如 hk_home、us_home），任意匹配该后缀的平台都会自动启用家宽过滤。")}
+            </p>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="res-max-score">
+              {t("最高允许风险分 (0-100)")}
+            </label>
+            <Input
+              id="res-max-score"
+              type="number"
+              min={0}
+              max={100}
+              value={resMaxScoreDraft}
+              onChange={(e) => {
+                setResDirty(true);
+                setResMaxScoreDraft(e.target.value);
+              }}
+            />
+            <p className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+              {t("已扫描的住宅 IP 若风险分超过此值，将自动从家宽平台淘汰。")}
+            </p>
+          </div>
+
+          <div className="field-group" style={{ gridColumn: "1 / -1" }}>
+            <label className="field-label">{t("额外指定家宽国家/地区（可选）")}</label>
+            <div style={{ maxWidth: 360 }}>
+              <SearchableSelect
+                value=""
+                options={regionSelectOptions.filter((opt) => !resForm.extra_regions.includes(opt.value))}
+                placeholder={t("默认跟随已有国家平台；可在此追加其他国家...")}
+                searchPlaceholder={t("输入国家/地区名称或代码（如 澳洲 / AU）")}
+                onChange={(val) => {
+                  if (!val || resForm.extra_regions.includes(val)) return;
+                  setResDirty(true);
+                  setResForm((prev) => ({
+                    ...prev,
+                    extra_regions: [...prev.extra_regions, val].sort(),
+                  }));
+                }}
+              />
+            </div>
+            {resForm.extra_regions.length > 0 ? (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+                {resForm.extra_regions.map((code) => {
+                  const upper = code.toUpperCase();
+                  const flag =
+                    upper.length === 2 && /^[A-Z]{2}$/.test(upper)
+                      ? String.fromCodePoint(...[...upper].map((c) => c.charCodeAt(0) + 127397)) + " "
+                      : "";
+                  return (
+                    <Badge key={code} variant="neutral" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <span>
+                        {flag}
+                        {getRegionName(code)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResDirty(true);
+                          setResForm((prev) => ({
+                            ...prev,
+                            extra_regions: prev.extra_regions.filter((r) => r !== code),
+                          }));
+                        }}
+                        style={{ background: "none", border: 0, cursor: "pointer", padding: 0, color: "inherit", lineHeight: 1 }}
+                        aria-label={t("移除")}
+                      >
+                        ×
+                      </button>
+                    </Badge>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+
+          <div
+            style={{
+              gridColumn: "1 / -1",
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+              gap: 12,
+            }}
+          >
+            <div className="subscription-switch-item">
+              <label className="subscription-switch-label" htmlFor="res-enabled">
+                <span>{t("启用自动创建家宽平台")}</span>
+              </label>
+              <Switch
+                id="res-enabled"
+                checked={resForm.enabled}
+                onChange={(e) => {
+                  setResDirty(true);
+                  setResForm((prev) => ({ ...prev, enabled: e.target.checked }));
+                }}
+              />
+            </div>
+
+            <div className="subscription-switch-item">
+              <label className="subscription-switch-label" htmlFor="res-include-mobile">
+                <span>{t("包含移动网络（4G/5G）")}</span>
+              </label>
+              <Switch
+                id="res-include-mobile"
+                checked={resForm.include_mobile}
+                onChange={(e) => {
+                  setResDirty(true);
+                  setResForm((prev) => ({ ...prev, include_mobile: e.target.checked }));
+                }}
+              />
+            </div>
+
+            <div className="subscription-switch-item">
+              <label className="subscription-switch-label" htmlFor="res-exclude-proxy">
+                <span>{t("排除代理标记节点")}</span>
+              </label>
+              <Switch
+                id="res-exclude-proxy"
+                checked={resForm.exclude_proxy}
+                onChange={(e) => {
+                  setResDirty(true);
+                  setResForm((prev) => ({ ...prev, exclude_proxy: e.target.checked }));
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="platform-config-actions">
+            <Button type="submit" size="sm" disabled={saveResidentialMutation.isPending}>
+              {saveResidentialMutation.isPending ? t("保存中...") : t("保存家宽配置")}
+            </Button>
+          </div>
+        </form>
+
+        {(residentialQuery.data?.platforms?.length ?? 0) > 0 ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <span className="muted" style={{ fontSize: 12 }}>
+              {t("当前托管的家宽平台（共 {{count}} 个）", { count: residentialQuery.data?.platforms.length ?? 0 })}
+            </span>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              {(residentialQuery.data?.platforms ?? []).map((item) => {
+                const upper = (item.region || "").toUpperCase();
+                const flag =
+                  upper.length === 2 && /^[A-Z]{2}$/.test(upper)
+                    ? String.fromCodePoint(...[...upper].map((c) => c.charCodeAt(0) + 127397)) + " "
+                    : "";
+                return (
+                  <Badge
+                    key={item.id}
+                    variant={item.routable_node_count > 0 ? "success" : "neutral"}
+                    style={{ padding: "5px 10px", fontSize: 12 }}
+                  >
+                    {flag}
+                    {item.name} · {item.routable_node_count} {t("节点")} / {item.unique_egress_ip_count} IP
+                  </Badge>
+                );
+              })}
+            </div>
+          </div>
+        ) : (
+          <p className="muted" style={{ fontSize: 12, margin: 0 }}>
+            {t("开启「启用自动创建家宽平台」并保存后，将为已有国家平台中有纯净家宽节点的国家自动创建对应后缀（{{suffix}}）的家宽平台。", {
+              suffix: resForm.suffix || "_home",
+            })}
+          </p>
         )}
       </Card>
 
