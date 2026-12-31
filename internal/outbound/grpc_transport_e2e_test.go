@@ -1,3 +1,5 @@
+//go:build with_grpc
+
 package outbound
 
 import (
@@ -57,10 +59,8 @@ func startGRPCServer(t *testing.T, port int, uuid string) func() {
 	return func() { _ = instance.Close() }
 }
 
-// The lite client must interoperate with grpc-go servers, otherwise forcing it
-// would trade a leak for broken gRPC nodes.
+// The same node must recover after a timeout and support concurrent streams.
 func TestGRPCTransportInteroperatesWithGRPCServer(t *testing.T) {
-	const uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
 	target := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "resin-grpc-ok")
 	})}
@@ -72,24 +72,48 @@ func TestGRPCTransportInteroperatesWithGRPCServer(t *testing.T) {
 	defer target.Close()
 
 	port := freeTCPPort(t)
-	defer startGRPCServer(t, port, uuid)()
-
 	builder := newTestSingboxBuilder(t)
 	defer builder.Close()
-	ob, err := builder.Build(grpcNodeOptions(t, fmt.Sprintf("127.0.0.1:%d", port), `{"type":"grpc","service_name":"tun"}`))
+	ob, err := builder.Build(grpcNodeOptions("vless", port))
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
 	defer common.Close(ob)
 
+	deadCtx, stop := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	requireDialError(t, grpcTestDial(deadCtx, ob), context.DeadlineExceeded)
+	stop()
+	defer startGRPCServer(t, port, grpcTestUUID)()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	conn, err := ob.DialContext(ctx, "tcp", M.ParseSocksaddr(targetLn.Addr().String()))
+	dest := M.ParseSocksaddr(targetLn.Addr().String())
+	other, err := ob.DialContext(ctx, "tcp", dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	conn, err := ob.DialContext(ctx, "tcp", dest)
 	if err != nil {
 		t.Fatalf("DialContext: %v", err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	// The native GRPCConn has a no-op Close. An outstanding read must
+	// nevertheless terminate, without hurting the other stream.
+	read := make(chan error, 1)
+	go func() {
+		_, err := other.Read(make([]byte, 1))
+		read <- err
+	}()
+	_ = other.Close()
+	select {
+	case err := <-read:
+		if err == nil {
+			t.Fatal("read on a closed stream succeeded")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not unblock the gRPC stream")
+	}
 	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: target\r\nConnection: close\r\n\r\n"); err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -97,7 +121,11 @@ func TestGRPCTransportInteroperatesWithGRPCServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read response: %v", err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "resin-grpc-ok") {
 		t.Fatalf("unexpected response %d %q", resp.StatusCode, body)
 	}

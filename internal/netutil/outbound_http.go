@@ -66,41 +66,34 @@ func HTTPGetViaOutbound(
 		}
 	}()
 
-	// net/http detaches in-flight dials, including the TLS handshake, from the
-	// request context so a later request could reuse the connection. This
-	// transport is single-use, so nothing ever would: on a stream transport
-	// that ignores deadlines (e.g. gRPC/H2 tunnels to a dead node) the
-	// handshake would block forever and leak the conn. Tie every dialed conn
-	// to the request context instead.
-	var dialed sync.Map // net.Conn -> struct{}
-	stopCloser := context.AfterFunc(ctx, func() {
-		dialed.Range(func(k, _ any) bool {
-			_ = k.(net.Conn).Close()
-			return true
-		})
-	})
-	defer stopCloser()
-
+	// net/http detaches dials from request cancellation for possible reuse.
+	// This transport belongs to just this fetch, including its redirects.
+	fetchCtx, cancel := context.WithCancel(WithoutHTTPTrace(ctx))
+	defer cancel()
 	transport := &http.Transport{
-		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := outbound.DialContext(WithoutHTTPTrace(dialCtx), network, M.ParseSocksaddr(addr))
+		DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+			conn, err := outbound.DialContext(fetchCtx, network, M.ParseSocksaddr(addr))
 			if err != nil {
 				return nil, err
 			}
-			dialed.Store(conn, struct{}{})
-			if ctx.Err() != nil {
+			if err := fetchCtx.Err(); err != nil {
 				_ = conn.Close()
-				return nil, context.Cause(ctx)
+				return nil, err
 			}
 			// Target TLS setup precedes GotConn and may fail. Retain the actual
 			// proxy connection's identity as soon as its dial has completed.
 			info := node.RelayInfoFromConn(conn)
 			relay.Store(&info)
+			hook := &connCloseHook{Conn: conn}
 			if opts.OnConnLifecycle != nil {
 				opts.OnConnLifecycle(ConnLifecycleOpen)
-				return &connCloseHook{Conn: conn, onClose: func() { opts.OnConnLifecycle(ConnLifecycleClose) }}, nil
+				hook.onClose = func() { opts.OnConnLifecycle(ConnLifecycleClose) }
 			}
-			return conn, nil
+			// During the target TLS handshake net/http has not yet handed
+			// the connection to the request. Close even streams that ignore
+			// socket deadlines, through the same once-only metrics hook.
+			hook.stop = context.AfterFunc(fetchCtx, func() { _ = hook.closeConn() })
+			return hook, nil
 		},
 		DisableKeepAlives: true,
 		ForceAttemptHTTP2: true,
@@ -159,6 +152,7 @@ func HTTPGetViaOutbound(
 // connCloseHook wraps a net.Conn and calls onClose exactly once on Close.
 type connCloseHook struct {
 	net.Conn
+	stop      func() bool
 	onClose   func()
 	closeOnce sync.Once
 	closeErr  error
@@ -167,6 +161,13 @@ type connCloseHook struct {
 func (c *connCloseHook) Upstream() any { return c.Conn }
 
 func (c *connCloseHook) Close() error {
+	if c.stop != nil {
+		c.stop()
+	}
+	return c.closeConn()
+}
+
+func (c *connCloseHook) closeConn() error {
 	c.closeOnce.Do(func() {
 		if c.onClose != nil {
 			c.onClose()

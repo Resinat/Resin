@@ -126,6 +126,19 @@ func TestOutboundTransportPool_UsesKeepAliveTransport(t *testing.T) {
 	}
 }
 
+func TestPooledTransportsBoundTLSHandshake(t *testing.T) {
+	pool := newOutboundTransportPool()
+	defer pool.CloseAll()
+	for _, transport := range []*http.Transport{
+		mustGetTransport(t, pool, node.Hash{1}, &noopOutbound{}, nil),
+		newDirectHTTPTransport(OutboundTransportConfig{}, nil),
+	} {
+		if transport.TLSHandshakeTimeout != 10*time.Second {
+			t.Fatalf("TLS handshake timeout = %v, want 10s", transport.TLSHandshakeTimeout)
+		}
+	}
+}
+
 func TestOutboundTransportPool_EvictRemovesNodeTransport(t *testing.T) {
 	pool := newOutboundTransportPool()
 	hash := node.Hash{1}
