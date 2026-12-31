@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Resinat/Resin/internal/proxy"
@@ -923,4 +924,98 @@ func TestInboundDemux_TryStartConnWorkerStopsOnceShutdownBegins(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for shutdown after worker completion")
 	}
+}
+
+type queueConnStub struct{ net.Conn }
+
+func (queueConnStub) Close() error { return nil }
+
+func fullConnChannelListener(t *testing.T) *connChannelListener {
+	t.Helper()
+	l := newConnChannelListener()
+	for range connChannelListenerCapacity {
+		if err := l.Enqueue(queueConnStub{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return l
+}
+
+func TestConnChannelListener_ConcurrentEnqueueAcceptDoesNotDeadlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := fullConnChannelListener(t)
+		defer l.Close()
+
+		const producers = 4 * connChannelListenerCapacity
+		for range producers {
+			go func() {
+				if err := l.Enqueue(queueConnStub{}); err != nil && !errors.Is(err, net.ErrClosed) {
+					t.Errorf("enqueue: %v", err)
+				}
+			}()
+		}
+		synctest.Wait() // All producers are waiting on the full queue.
+
+		// Model the instant after a consumer drains a full queue, before
+		// any notified producer reacquires the lock. Only the producers
+		// still asleep are represented above. The next Enqueue stands in
+		// for the first producer to resume.
+		l.mu.Lock()
+		l.conns = l.conns[:0]
+		l.mu.Unlock()
+
+		consumed := 0
+		go func() {
+			for consumed < producers+1 {
+				if _, err := l.Accept(); err != nil {
+					return
+				}
+				consumed++
+			}
+		}()
+		synctest.Wait() // Accept is waiting on the empty queue.
+
+		// With a shared Cond, each enqueue wakes another producer until
+		// the queue fills, leaving the consumer asleep indefinitely.
+		if err := l.Enqueue(queueConnStub{}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if consumed != producers+1 {
+			t.Fatalf("accepted %d of %d connections before stalling", consumed, producers+1)
+		}
+	})
+}
+
+func TestConnChannelListener_CloseWakesAllWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		empty := newConnChannelListener()
+		full := fullConnChannelListener(t)
+
+		const waiters = 3
+		results := make(chan error, 2*waiters)
+		for range waiters {
+			go func() {
+				_, err := empty.Accept()
+				results <- err
+			}()
+			go func() { results <- full.Enqueue(queueConnStub{}) }()
+		}
+		synctest.Wait()
+		if len(results) != 0 {
+			t.Fatal("Accept or Enqueue returned before Close")
+		}
+
+		empty.Close()
+		full.Close()
+		synctest.Wait()
+		if len(results) != 2*waiters {
+			t.Fatalf("Close woke %d of %d waiters", len(results), 2*waiters)
+		}
+		for range len(results) {
+			if err := <-results; !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("blocked call returned %v, want net.ErrClosed", err)
+			}
+		}
+	})
 }
