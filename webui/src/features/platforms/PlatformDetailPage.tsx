@@ -11,6 +11,7 @@ import { Card } from "../../components/ui/Card";
 import { DataTable } from "../../components/ui/DataTable";
 import { Input } from "../../components/ui/Input";
 import { OffsetPagination } from "../../components/ui/OffsetPagination";
+import { SearchableSelect } from "../../components/ui/SearchableSelect";
 import { Select } from "../../components/ui/Select";
 import { Switch } from "../../components/ui/Switch";
 import { Textarea } from "../../components/ui/Textarea";
@@ -22,11 +23,14 @@ import { readPageSize, savePageSize } from "../../lib/page-size";
 import { formatDateTime, formatGoDuration, formatRelativeTime } from "../../lib/time";
 import {
   clearAllPlatformLeases,
+  clearPlatformFixedEgressIP,
   deletePlatform,
   deletePlatformLease,
   getPlatform,
+  getPlatformFixedEgressIP,
   listPlatformLeases,
   resetPlatform,
+  setPlatformFixedEgressIP,
   updatePlatform,
 } from "./api";
 import {
@@ -72,6 +76,8 @@ export function PlatformDetailPage() {
   const [leasePageSize, setLeasePageSize] = useState<number>(() => readPageSize("platform-leases", LEASE_PAGE_SIZE_OPTIONS, LEASE_PAGE_SIZE_OPTIONS[0]));
   const [leaseSearch, setLeaseSearch] = useState("");
   const [debouncedLeaseSearch, setDebouncedLeaseSearch] = useState("");
+  const [fixedIPInput, setFixedIPInput] = useState("");
+  const [fixedIPFallback, setFixedIPFallback] = useState(true);
   const { toasts, showToast, dismissToast } = useToast();
   const queryClient = useQueryClient();
   const formatPlatformMutationError = (error: unknown) => {
@@ -91,6 +97,22 @@ export function PlatformDetailPage() {
   });
 
   const platform = platformQuery.data ?? null;
+
+  const fixedIPQuery = useQuery({
+    queryKey: ["platform-fixed-egress-ip", platformId],
+    queryFn: () => getPlatformFixedEgressIP(platformId),
+    enabled: Boolean(platformId),
+    refetchInterval: 30_000,
+  });
+  const currentFixedIP = fixedIPQuery.data?.fixed_egress_ip ?? "";
+  const currentFixedFallback = fixedIPQuery.data?.fallback_on_failure ?? false;
+  const currentFixedFallbackActive = fixedIPQuery.data?.fallback_active ?? false;
+  const candidateEgressIPs = fixedIPQuery.data?.available_egress_ips ?? [];
+
+  useEffect(() => {
+    setFixedIPInput(currentFixedIP);
+    setFixedIPFallback(currentFixedIP ? currentFixedFallback : true);
+  }, [currentFixedIP, currentFixedFallback, platformId]);
 
   const leaseQuery = useQuery({
     queryKey: ["platform-leases", platform?.id, leasePage, leasePageSize, debouncedLeaseSearch],
@@ -187,10 +209,21 @@ export function PlatformDetailPage() {
         throw new Error("平台不存在或已被删除");
       }
 
-      return updatePlatform(platform.id, toPlatformUpdateInput(formData));
+      const updated = await updatePlatform(platform.id, toPlatformUpdateInput(formData));
+      const nextFixedIP = fixedIPInput.trim();
+      const fixedChanged = nextFixedIP !== currentFixedIP || (nextFixedIP !== "" && fixedIPFallback !== currentFixedFallback);
+      if (fixedChanged) {
+        if (nextFixedIP === "") {
+          await clearPlatformFixedEgressIP(platform.id);
+        } else {
+          await setPlatformFixedEgressIP(platform.id, nextFixedIP, fixedIPFallback, true);
+        }
+      }
+      return updated;
     },
     onSuccess: async (updated) => {
       await invalidatePlatform(updated.id);
+      await queryClient.invalidateQueries({ queryKey: ["platform-fixed-egress-ip", updated.id] });
       editForm.reset(platformToFormValues(updated));
       showToast("success", t("平台 {{name}} 已更新", { name: updated.name }));
     },
@@ -473,6 +506,15 @@ export function PlatformDetailPage() {
                   <span>{t("请求失败熔断")}</span>
                   <strong>{platform.passive_circuit_breaker_disabled ? t("已关闭") : t("已开启")}</strong>
                 </span>
+                {currentFixedIP ? (
+                  <span className="platform-fact">
+                    <span>{t("固定出口 IP")}</span>
+                    <strong>
+                      {currentFixedIP}
+                      {currentFixedFallbackActive ? ` (${t("已回退")})` : ""}
+                    </strong>
+                  </span>
+                ) : null}
               </div>
             </div>
           </Card>
@@ -616,6 +658,79 @@ export function PlatformDetailPage() {
                         </option>
                       ))}
                     </Select>
+                  </div>
+
+                  <div className="field-group">
+                    <label
+                      className="field-label"
+                      htmlFor="detail-edit-fixed-egress-ip"
+                      style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                    >
+                      <span>{t("固定出口 IP")}</span>
+                      {currentFixedIP && currentFixedFallbackActive ? (
+                        <Badge variant="danger">{t("已回退")}</Badge>
+                      ) : null}
+                    </label>
+                    <SearchableSelect
+                      id="detail-edit-fixed-egress-ip"
+                      value={fixedIPInput}
+                      allowClear
+                      clearLabel={t("不固定（使用全部可用节点）")}
+                      placeholder={t("不固定（使用全部可用节点）")}
+                      searchPlaceholder={t("搜索候选出口 IP 或地区代码")}
+                      emptyText={t("无匹配项")}
+                      options={[
+                        ...(currentFixedIP && !candidateEgressIPs.some((item) => item.egress_ip === currentFixedIP)
+                          ? [
+                              {
+                                value: currentFixedIP,
+                                label: `${currentFixedIP} (${t("当前已固定 · 暂无可用节点")})`,
+                                keywords: currentFixedIP,
+                              },
+                            ]
+                          : []),
+                        ...candidateEgressIPs.map((item) => {
+                          const regionUpper = (item.region || "").toUpperCase();
+                          const flag =
+                            regionUpper.length === 2 && /^[A-Z]{2}$/.test(regionUpper)
+                              ? String.fromCodePoint(...[...regionUpper].map((c) => c.charCodeAt(0) + 127397)) + " "
+                              : "";
+                          return {
+                            value: item.egress_ip,
+                            label: `${flag}${item.egress_ip}${regionUpper ? ` [${regionUpper}]` : ""} · ${t("{{count}} 个节点", { count: item.node_count })}`,
+                            keywords: `${item.egress_ip} ${regionUpper}`,
+                          };
+                        }),
+                      ]}
+                      onChange={(next) => setFixedIPInput(next)}
+                    />
+                    <p className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+                      {t("可选。留空则按平台全部可用节点正常分配；切换或清空后点击保存生效并自动释放旧租约。")}
+                    </p>
+                  </div>
+
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="detail-edit-fixed-egress-fallback" style={{ visibility: "hidden" }}>
+                      {t("固定 IP 失效时自动切换")}
+                    </label>
+                    <div className="subscription-switch-item">
+                      <label className="subscription-switch-label" htmlFor="detail-edit-fixed-egress-fallback">
+                        <span>{t("固定 IP 失效时自动切换")}</span>
+                        <span
+                          className="subscription-info-icon"
+                          title={t("开启后，当固定出口 IP 对应的全部节点不可用时，自动切换到下一个健康出口 IP 并锁定为新的唯一出口（不再切回旧 IP）。")}
+                          aria-label={t("开启后，当固定出口 IP 对应的全部节点不可用时，自动切换到下一个健康出口 IP 并锁定为新的唯一出口（不再切回旧 IP）。")}
+                          tabIndex={0}
+                        >
+                          <Info size={13} />
+                        </span>
+                      </label>
+                      <Switch
+                        id="detail-edit-fixed-egress-fallback"
+                        checked={fixedIPFallback}
+                        onChange={(e) => setFixedIPFallback(e.target.checked)}
+                      />
+                    </div>
                   </div>
 
                   <div

@@ -763,6 +763,18 @@ Note: Once enabled, requests without authentication information are rejected ins
   "总请求": "Total requests",
   "最近错误：{{message}}": "Recent error: {{message}}",
   "配置已更新（{{count}} 项变更）": "Config updated ({{count}} changes)",
+  "固定出口 IP": "Pinned Egress IP",
+  "不固定（使用全部可用节点）": "Not pinned (use all routable nodes)",
+  "搜索候选出口 IP 或地区代码": "Search candidate egress IP or region",
+  "当前已固定 · 暂无可用节点": "Currently pinned · no healthy nodes",
+  "{{count}} 个节点": "{{count}} nodes",
+  "可选。留空则按平台全部可用节点正常分配；切换或清空后点击保存生效并自动释放旧租约。":
+    "Optional. Leave unpinned to use all routable nodes; saving applies immediately and evicts mismatched leases.",
+  "固定 IP 失效时自动切换": "Auto-switch when pinned IP fails",
+  "开启后，当固定出口 IP 对应的全部节点不可用时，自动切换到下一个健康出口 IP 并锁定为新的唯一出口（不再切回旧 IP）。":
+    "When enabled, automatically switches to the next healthy egress IP and pins it as the new single egress if all nodes for the current pinned IP fail (never flapping back).",
+  "已回退": "Fallback",
+  "输入关键词搜索...": "Search keywords...",
 };
 
 export function translateDocumentTitle(locale: AppLocale): string {
