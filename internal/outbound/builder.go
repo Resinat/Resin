@@ -184,6 +184,10 @@ func (b *SingboxBuilder) build(rawOptions json.RawMessage, upstream adapter.Outb
 		})
 	}
 
+	return b.createOutbound(ctx, outboundConfig)
+}
+
+func (b *SingboxBuilder) createNativeOutbound(ctx context.Context, outboundConfig option.Outbound) (adapter.Outbound, error) {
 	// 2. Create the outbound instance via the registry.
 	logger := b.logFactory.NewLogger("outbound/" + outboundConfig.Type)
 	ob, err := b.registry.CreateOutbound(

@@ -128,6 +128,13 @@ func (p *OutboundTransportPool) CloseAll() {
 	p.transports.Clear()
 }
 
+// outboundTLSHandshakeTimeout bounds target TLS handshakes on pooled
+// transports. net/http runs dials detached from the request context, so on a
+// node transport that ignores deadlines (e.g. a gRPC/H2 tunnel to a dead node)
+// an unbounded handshake parks its goroutine and conn forever. Matches
+// http.DefaultTransport.
+const outboundTLSHandshakeTimeout = 10 * time.Second
+
 func (p *OutboundTransportPool) newReusableOutboundTransport(ob adapter.Outbound, sink MetricsEventSink) *http.Transport {
 	return &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -143,6 +150,7 @@ func (p *OutboundTransportPool) newReusableOutboundTransport(ob adapter.Outbound
 		},
 		DisableKeepAlives:   false,
 		ForceAttemptHTTP2:   true,
+		TLSHandshakeTimeout: outboundTLSHandshakeTimeout,
 		MaxIdleConns:        p.config.MaxIdleConns,
 		MaxIdleConnsPerHost: p.config.MaxIdleConnsPerHost,
 		IdleConnTimeout:     p.config.IdleConnTimeout,
@@ -166,6 +174,7 @@ func newDirectHTTPTransport(cfg OutboundTransportConfig, sink MetricsEventSink) 
 		},
 		DisableKeepAlives:   false,
 		ForceAttemptHTTP2:   true,
+		TLSHandshakeTimeout: outboundTLSHandshakeTimeout,
 		MaxIdleConns:        cfg.MaxIdleConns,
 		MaxIdleConnsPerHost: cfg.MaxIdleConnsPerHost,
 		IdleConnTimeout:     cfg.IdleConnTimeout,

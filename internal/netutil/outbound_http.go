@@ -66,21 +66,34 @@ func HTTPGetViaOutbound(
 		}
 	}()
 
+	// net/http detaches dials from request cancellation for possible reuse.
+	// This transport belongs to just this fetch, including its redirects.
+	fetchCtx, cancel := context.WithCancel(WithoutHTTPTrace(ctx))
+	defer cancel()
 	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			conn, err := outbound.DialContext(WithoutHTTPTrace(ctx), network, M.ParseSocksaddr(addr))
+		DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+			conn, err := outbound.DialContext(fetchCtx, network, M.ParseSocksaddr(addr))
 			if err != nil {
+				return nil, err
+			}
+			if err := fetchCtx.Err(); err != nil {
+				_ = conn.Close()
 				return nil, err
 			}
 			// Target TLS setup precedes GotConn and may fail. Retain the actual
 			// proxy connection's identity as soon as its dial has completed.
 			info := node.RelayInfoFromConn(conn)
 			relay.Store(&info)
+			hook := &connCloseHook{Conn: conn}
 			if opts.OnConnLifecycle != nil {
 				opts.OnConnLifecycle(ConnLifecycleOpen)
-				return &connCloseHook{Conn: conn, onClose: func() { opts.OnConnLifecycle(ConnLifecycleClose) }}, nil
+				hook.onClose = func() { opts.OnConnLifecycle(ConnLifecycleClose) }
 			}
-			return conn, nil
+			// During the target TLS handshake net/http has not yet handed
+			// the connection to the request. Close even streams that ignore
+			// socket deadlines, through the same once-only metrics hook.
+			hook.stop = context.AfterFunc(fetchCtx, func() { _ = hook.closeConn() })
+			return hook, nil
 		},
 		DisableKeepAlives: true,
 		ForceAttemptHTTP2: true,
@@ -139,6 +152,7 @@ func HTTPGetViaOutbound(
 // connCloseHook wraps a net.Conn and calls onClose exactly once on Close.
 type connCloseHook struct {
 	net.Conn
+	stop      func() bool
 	onClose   func()
 	closeOnce sync.Once
 	closeErr  error
@@ -147,6 +161,13 @@ type connCloseHook struct {
 func (c *connCloseHook) Upstream() any { return c.Conn }
 
 func (c *connCloseHook) Close() error {
+	if c.stop != nil {
+		c.stop()
+	}
+	return c.closeConn()
+}
+
+func (c *connCloseHook) closeConn() error {
 	c.closeOnce.Do(func() {
 		if c.onClose != nil {
 			c.onClose()
