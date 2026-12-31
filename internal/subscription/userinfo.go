@@ -2,97 +2,68 @@ package subscription
 
 import (
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
-// Userinfo holds provider-reported traffic quota and expiration metadata
-// parsed from the standard Subscription-Userinfo HTTP response header.
+// Userinfo is an immutable snapshot of the provider's Subscription-Userinfo
+// header. A missing counter is unknown, even when another counter is zero.
 type Userinfo struct {
-	Upload      int64 // uploaded bytes reported by provider (>= 0)
-	Download    int64 // downloaded bytes reported by provider (>= 0)
-	Total       int64 // total traffic quota in bytes (>= 0; 0 if unspecified)
-	Expire      int64 // unix timestamp in seconds (0 if unlimited/unspecified)
-	UpdatedAtNs int64 // unix timestamp in nanoseconds when fetched
+	Upload       *int64     `json:"upload,omitempty"`
+	Download     *int64     `json:"download,omitempty"`
+	Total        *int64     `json:"total,omitempty"`
+	Expire       *time.Time `json:"expire,omitempty"`
+	NeverExpires bool       `json:"never_expires,omitempty"`
 }
 
-// Clone returns a shallow copy of u, or nil if u is nil.
-func (u *Userinfo) Clone() *Userinfo {
-	if u == nil {
+var userinfoField = regexp.MustCompile(`(?i)(?:^|[;,\s])(upload|download|total|expire)\s*=\s*([+.\d][^;,\s]*)`)
+
+func ParseUserinfoHeader(raw string) *Userinfo {
+	if raw == "" {
 		return nil
 	}
-	cp := *u
-	return &cp
-}
-
-// ParseUserinfoHeader parses a standard Subscription-Userinfo HTTP header value,
-// e.g. "upload=12345; download=67890; total=107374182400; expire=1799999999".
-//
-// Parsing is case-insensitive on keys, tolerates extra whitespace, unknown keys,
-// and decimal/scientific-notation numeric values. Returns (nil, false) if no
-// recognized non-negative numeric field is present.
-func ParseUserinfoHeader(raw string) (*Userinfo, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, false
-	}
-
-	var ui Userinfo
-	matched := false
-
-	// Split by ';' first, and also handle comma-separated or whitespace-separated pairs.
-	fields := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ';' || r == ',' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
-	})
-
-	for _, field := range fields {
-		eq := strings.IndexByte(field, '=')
-		if eq <= 0 || eq == len(field)-1 {
+	var info Userinfo
+	for _, field := range userinfoField.FindAllStringSubmatch(raw, -1) {
+		value := field[2]
+		if strings.EqualFold(field[1], "expire") {
+			// Only an explicit zero timestamp means unlimited. Keep dates
+			// within the year range supported by RFC 3339 and JSON.
+			seconds, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || seconds < 0 || seconds > 253402300799 {
+				continue
+			}
+			info.Expire, info.NeverExpires = nil, seconds == 0
+			if seconds > 0 {
+				expiry := time.Unix(seconds, 0).UTC()
+				info.Expire = &expiry
+			}
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(field[:eq]))
-		valStr := strings.TrimSpace(field[eq+1:])
-		if valStr == "" {
-			continue
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			// Some providers send decimal or scientific notation for bytes.
+			f, err := strconv.ParseFloat(value, 64)
+			if err != nil || math.IsNaN(f) || f < 0 || f >= 1<<63 {
+				continue
+			}
+			n = int64(f)
 		}
-
-		val, ok := parseNonNegativeInt64(valStr)
-		if !ok {
-			continue
-		}
-
-		switch key {
-		case "upload":
-			ui.Upload = val
-			matched = true
-		case "download":
-			ui.Download = val
-			matched = true
-		case "total":
-			ui.Total = val
-			matched = true
-		case "expire":
-			ui.Expire = val
-			matched = true
-		}
-	}
-
-	if !matched {
-		return nil, false
-	}
-	return &ui, true
-}
-
-func parseNonNegativeInt64(raw string) (int64, bool) {
-	if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
 		if n < 0 {
-			return 0, false
+			continue
 		}
-		return n, true
+		switch strings.ToLower(field[1]) {
+		case "upload":
+			info.Upload = &n
+		case "download":
+			info.Download = &n
+		case "total":
+			info.Total = &n
+		}
 	}
-	f, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > float64(math.MaxInt64) {
-		return 0, false
+	if info == (Userinfo{}) {
+		return nil
 	}
-	return int64(f), true
+	return &info
 }

@@ -1207,69 +1207,6 @@ a {
   grid-column: span 2;
 }
 
-.sub-quota-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 138px;
-  font-variant-numeric: tabular-nums;
-}
-
-.sub-quota-top {
-  display: flex;
-  align-items: baseline;
-  gap: 4px;
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.sub-quota-rem {
-  font-weight: 700;
-  color: var(--text-primary);
-}
-
-.sub-quota-total {
-  font-size: 11px;
-  color: var(--text-muted);
-}
-
-.sub-quota-bar {
-  width: 100%;
-  height: 5px;
-  border-radius: 999px;
-  background: rgba(37, 72, 120, 0.12);
-  overflow: hidden;
-}
-
-.sub-quota-bar-fill {
-  height: 100%;
-  border-radius: 999px;
-  transition: width 0.2s ease;
-}
-
-.sub-quota-bar-fill.normal {
-  background: #0f9d8b;
-}
-
-.sub-quota-bar-fill.warning {
-  background: #f18f01;
-}
-
-.sub-quota-bar-fill.danger {
-  background: #d94343;
-}
-
-.sub-quota-exp {
-  font-size: 11px;
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-
-.sub-quota-exp.expired {
-  color: #d94343;
-  font-weight: 600;
-}
-
 .dashboard-panel-header h3 {
   margin: 0;
   font-size: 16px;
@@ -1694,6 +1631,30 @@ a {
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--text-muted);
+}
+
+.sub-quota-cell {
+  display: grid;
+  gap: 3px;
+  min-width: 138px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.sub-quota-cell progress {
+  width: 100%;
+  height: 8px;
+}
+
+.sub-quota-cell small {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.sub-quota-cell .expired {
+  color: var(--danger);
+  font-weight: 600;
 }
 
 .subscriptions-status-cell {
@@ -2364,12 +2325,7 @@ a {
   min-width: 1020px;
 }
 
-.data-table-subs th:nth-child(9),
-.data-table-subs td:nth-child(9),
-.data-table-subs th:nth-child(10),
-.data-table-subs td:nth-child(10),
-.data-table-subs th:nth-child(11),
-.data-table-subs td:nth-child(11) {
+.data-table-subs :is(th, td):nth-last-child(-n+3) {
   width: 1%;
   white-space: nowrap;
 }

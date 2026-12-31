@@ -118,6 +118,7 @@ type Subscription struct {
 	// Mutable fields guarded by mu.
 	mu         sync.RWMutex
 	url        string
+	userinfo   *Userinfo // in memory only, tied to url
 	sourceType string
 	content    string
 	// updateIntervalNs is the configured subscription refresh interval.
@@ -137,12 +138,11 @@ type Subscription struct {
 	CreatedAtNs int64
 	UpdatedAtNs int64
 
-	// Runtime-only fields (NOT persisted in state.db). Atomic for lock-free reads
+	// Runtime-only fields (NOT persisted). Atomic for lock-free reads
 	// from the scheduler's due-check loop.
 	LastCheckedNs atomic.Int64
 	LastUpdatedNs atomic.Int64
 	LastError     atomic.Pointer[string]
-	userinfo      atomic.Pointer[Userinfo]
 
 	// Scheduler sequencing for stale-attempt guards.
 	attemptSeq     atomic.Int64
@@ -183,17 +183,6 @@ func (s *Subscription) SetLastError(err string) { s.LastError.Store(&err) }
 // GetLastError atomically loads the last error string.
 func (s *Subscription) GetLastError() string { return *s.LastError.Load() }
 
-// Userinfo returns a defensive copy of the subscription's provider-reported
-// quota metadata, or nil if unavailable.
-func (s *Subscription) Userinfo() *Userinfo {
-	return s.userinfo.Load().Clone()
-}
-
-// SetUserinfo atomically replaces the subscription's provider-reported quota metadata.
-func (s *Subscription) SetUserinfo(ui *Userinfo) {
-	s.userinfo.Store(ui.Clone())
-}
-
 // NextAttemptSeq returns a strictly increasing sequence for refresh attempts.
 func (s *Subscription) NextAttemptSeq() int64 { return s.attemptSeq.Add(1) }
 
@@ -233,6 +222,20 @@ func (s *Subscription) URL() string {
 	return s.url
 }
 
+// URLAndUserinfo reads the URL and its read-only quota snapshot together.
+func (s *Subscription) URLAndUserinfo() (string, *Userinfo) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.url, s.userinfo
+}
+
+// SetUserinfo publishes the successful refresh's immutable snapshot.
+func (s *Subscription) SetUserinfo(info *Userinfo) {
+	s.mu.Lock()
+	s.userinfo = info
+	s.mu.Unlock()
+}
+
 // SourceType returns the subscription source type (thread-safe).
 func (s *Subscription) SourceType() string {
 	s.mu.RLock()
@@ -263,6 +266,9 @@ func (s *Subscription) UpdateIntervalNs() int64 {
 func (s *Subscription) SetFetchConfig(url string, updateIntervalNs int64) {
 	s.mu.Lock()
 	changed := s.url != url || s.updateIntervalNs != updateIntervalNs
+	if s.url != url {
+		s.userinfo = nil
+	}
 	s.url = url
 	s.updateIntervalNs = updateIntervalNs
 	if changed {
@@ -277,6 +283,7 @@ func (s *Subscription) SetSourceType(sourceType string) {
 	s.mu.Lock()
 	if s.sourceType != sourceType {
 		s.sourceType = sourceType
+		s.userinfo = nil
 		s.configVersion.Add(1)
 	}
 	s.mu.Unlock()

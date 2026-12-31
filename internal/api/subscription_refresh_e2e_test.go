@@ -29,6 +29,7 @@ func TestAPIContract_SubscriptionRefreshAction_E2EHTTPSource(t *testing.T) {
 		if got := r.Header.Get("User-Agent"); got != userAgent {
 			t.Fatalf("subscription user-agent: got %q, want %q", got, userAgent)
 		}
+		w.Header().Set("Subscription-Userinfo", "upload=0; download=300; total=1000; expire=0")
 		_, _ = w.Write([]byte(subPayload))
 	}))
 	defer subscriptionSource.Close()
@@ -80,8 +81,8 @@ func TestAPIContract_SubscriptionRefreshAction_E2EHTTPSource(t *testing.T) {
 	if refreshBody["status"] != "ok" {
 		t.Fatalf("refresh response status: got %v, want ok", refreshBody["status"])
 	}
-	if subscriptionHits.Load() == 0 {
-		t.Fatal("subscription HTTP source was not requested")
+	if hits := subscriptionHits.Load(); hits != 1 {
+		t.Fatalf("expected one subscription request, got %d", hits)
 	}
 
 	getRec := doJSONRequest(t, srv, http.MethodGet, "/api/v1/subscriptions/"+subID, nil, true)
@@ -89,6 +90,10 @@ func TestAPIContract_SubscriptionRefreshAction_E2EHTTPSource(t *testing.T) {
 		t.Fatalf("get subscription status: got %d, want %d, body=%s", getRec.Code, http.StatusOK, getRec.Body.String())
 	}
 	subBody := decodeJSONMap(t, getRec)
+	quota, ok := subBody["userinfo"].(map[string]any)
+	if !ok || quota["upload"] != float64(0) || quota["download"] != float64(300) || quota["total"] != float64(1000) || quota["never_expires"] != true {
+		t.Fatalf("unexpected quota: %+v", subBody["userinfo"])
+	}
 	if got, _ := subBody["id"].(string); got != subID {
 		t.Fatalf("subscription id: got %q, want %q", got, subID)
 	}
@@ -176,6 +181,9 @@ func TestAPIContract_SubscriptionRefreshAction_E2ELocalSource(t *testing.T) {
 		t.Fatalf("get local subscription status: got %d, want %d, body=%s", getRec.Code, http.StatusOK, getRec.Body.String())
 	}
 	subBody := decodeJSONMap(t, getRec)
+	if _, ok := subBody["userinfo"]; ok {
+		t.Fatal("local subscriptions must not report provider quota")
+	}
 	if got := subBody["node_count"]; got != float64(1) {
 		t.Fatalf("local subscription node_count after refresh: got %v, want %v", got, 1)
 	}

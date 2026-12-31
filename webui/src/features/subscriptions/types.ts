@@ -1,9 +1,9 @@
 export type SubscriptionUserinfo = {
-  upload: number;
-  download: number;
-  total: number;
+  upload?: number;
+  download?: number;
+  total?: number;
   expire?: string;
-  updated_at?: string;
+  never_expires?: boolean;
 };
 
 export type Subscription = {

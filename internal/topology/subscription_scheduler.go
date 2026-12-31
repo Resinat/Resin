@@ -23,14 +23,8 @@ type SubscriptionScheduler struct {
 	downloadCtx    context.Context
 	cancelDownload context.CancelFunc
 
-	// Fetcher fetches subscription data from a URL (body only).
-	// Optional; injectable for testing. When nil and FetcherWithHeaders is nil,
-	// the scheduler fetches via Downloader (preserving response headers when supported).
+	// Optional body-only fetcher for tests.
 	Fetcher func(url string) ([]byte, error)
-
-	// FetcherWithHeaders fetches subscription body and HTTP headers from a URL.
-	// Optional; takes precedence over Fetcher when non-nil.
-	FetcherWithHeaders func(url string) (netutil.DownloadResponse, error)
 
 	// For persistence.
 	onSubUpdated func(sub *subscription.Subscription)
@@ -46,10 +40,9 @@ type SubscriptionScheduler struct {
 type SchedulerConfig struct {
 	SubManager   *SubscriptionManager
 	Pool         *GlobalNodePool
-	Downloader         netutil.Downloader                                 // shared downloader
-	Fetcher            func(url string) ([]byte, error)                   // optional body-only fetcher for tests
-	FetcherWithHeaders func(url string) (netutil.DownloadResponse, error) // optional header-aware fetcher for tests
-	OnSubUpdated       func(sub *subscription.Subscription)
+	Downloader   netutil.Downloader               // shared downloader
+	Fetcher      func(url string) ([]byte, error) // optional, defaults to Downloader.Download
+	OnSubUpdated func(sub *subscription.Subscription)
 	// OnSubReenabledNode is fired after false->true enabled transition.
 	OnSubReenabledNode func(hash node.Hash)
 }
@@ -57,19 +50,17 @@ type SchedulerConfig struct {
 // NewSubscriptionScheduler creates a new scheduler.
 func NewSubscriptionScheduler(cfg SchedulerConfig) *SubscriptionScheduler {
 	downloadCtx, cancelDownload := context.WithCancel(context.Background())
-	sched := &SubscriptionScheduler{
+	return &SubscriptionScheduler{
 		subManager:         cfg.SubManager,
 		pool:               cfg.Pool,
 		downloader:         cfg.Downloader,
 		downloadCtx:        downloadCtx,
 		cancelDownload:     cancelDownload,
 		Fetcher:            cfg.Fetcher,
-		FetcherWithHeaders: cfg.FetcherWithHeaders,
 		onSubUpdated:       cfg.OnSubUpdated,
 		onSubReenabledNode: cfg.OnSubReenabledNode,
 		stopCh:             make(chan struct{}),
 	}
-	return sched
 }
 
 // Start launches the background scheduler goroutine.
@@ -196,38 +187,28 @@ func (s *SubscriptionScheduler) runUpdatesWithWorkerLimit(subs []*subscription.S
 func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscription) {
 	attemptStartedNs := time.Now().UnixNano()
 	attemptSeq := sub.NextAttemptSeq()
+	attemptConfigVersion := sub.ConfigVersion()
 	attemptURL := sub.URL()
 	attemptSourceType := sub.SourceType()
 	attemptContent := sub.Content()
-	attemptConfigVersion := sub.ConfigVersion()
 
 	// 1. Fetch/read content (lock-free).
 	var (
-		body            []byte
-		userinfoHeader  string
-		headersCaptured bool
-		err             error
+		body     []byte
+		userinfo string
+		err      error
 	)
-	if attemptSourceType == subscription.SourceTypeLocal {
+	switch {
+	case attemptSourceType == subscription.SourceTypeLocal:
 		body = []byte(attemptContent)
-	} else {
-		var resp netutil.DownloadResponse
-		resp, headersCaptured, err = s.fetchRemote(attemptURL)
-		if err != nil {
-			s.handleUpdateFailure(sub, attemptStartedNs, attemptSeq, attemptConfigVersion, "fetch", err)
-			return
-		}
-		body = resp.Body
-		if headersCaptured && resp.Headers != nil {
-			userinfoHeader = resp.Headers.Get("Subscription-Userinfo")
-		}
+	case s.Fetcher != nil:
+		body, err = s.Fetcher(attemptURL)
+	default:
+		body, userinfo, err = netutil.DownloadSubscription(s.downloadCtx, s.downloader, attemptURL)
 	}
-
-	var parsedUserinfo *subscription.Userinfo
-	if headersCaptured && userinfoHeader != "" {
-		if ui, ok := subscription.ParseUserinfoHeader(userinfoHeader); ok {
-			parsedUserinfo = ui
-		}
+	if err != nil {
+		s.handleUpdateFailure(sub, attemptStartedNs, attemptSeq, attemptConfigVersion, "fetch", err)
+		return
 	}
 
 	// 2. Parse (lock-free).
@@ -236,6 +217,8 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 		s.handleUpdateFailure(sub, attemptStartedNs, attemptSeq, attemptConfigVersion, "parse", err)
 		return
 	}
+
+	quota := subscription.ParseUserinfoHeader(userinfo)
 
 	// 3. Build refreshed managed nodes map (lock-free, pure computation).
 	refreshedManagedNodes := subscription.NewManagedNodes()
@@ -336,19 +319,11 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 		for _, h := range removed {
 			s.pool.RemoveNodeFromSub(h, sub.ID)
 		}
-		// 5. Update timestamps and provider quota metadata (inside lock, using current time).
+		// 5. Update timestamps (inside lock, using current time).
 		now := time.Now().UnixNano()
 		sub.LastCheckedNs.Store(now)
 		sub.LastUpdatedNs.Store(now)
-		if attemptSourceType == subscription.SourceTypeRemote && headersCaptured {
-			if parsedUserinfo != nil {
-				ui := parsedUserinfo.Clone()
-				ui.UpdatedAtNs = now
-				sub.SetUserinfo(ui)
-			} else {
-				sub.SetUserinfo(nil)
-			}
-		}
+		sub.SetUserinfo(quota)
 		sub.MarkAppliedAttempt(attemptSeq)
 		sub.SetLastError("")
 		applied = true
@@ -484,21 +459,4 @@ func (s *SubscriptionScheduler) RenameSubscription(sub *subscription.Subscriptio
 			return true
 		})
 	})
-}
-
-func (s *SubscriptionScheduler) fetchRemote(url string) (netutil.DownloadResponse, bool, error) {
-	if s.FetcherWithHeaders != nil {
-		resp, err := s.FetcherWithHeaders(url)
-		return resp, true, err
-	}
-	if s.Fetcher != nil {
-		body, err := s.Fetcher(url)
-		return netutil.DownloadResponse{Body: body}, false, err
-	}
-	if hd, ok := s.downloader.(netutil.HeaderDownloader); ok {
-		resp, err := hd.DownloadWithHeaders(s.downloadCtx, url)
-		return resp, true, err
-	}
-	body, err := s.downloader.Download(s.downloadCtx, url)
-	return netutil.DownloadResponse{Body: body}, false, err
 }

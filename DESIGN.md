@@ -1455,6 +1455,10 @@ API 阻塞到重建完成为止。
 
 `healthy_node_count` 规则：所属订阅启用，节点当前模式的出站就绪且未熔断。
 
+远程订阅可返回只读的 `userinfo`，取自服务商的 `Subscription-Userinfo` 响应头。`upload`、`download`、`total` 的单位是字节，`expire` 为 RFC3339 时间。只有服务商明确返回 `expire=0` 时才有 `never_expires=true`。未提供或无效的字段会省略。
+
+套餐信息只保存在内存中。刷新失败时保留上次成功的结果，成功刷新但没有有效套餐信息时清空。更换订阅地址立即清空，重启后等待首次成功刷新。
+
 * `source_type=remote`：`url` 非空，`content` 为空字符串。
 * `source_type=local`：`content` 非空，`url` 为空字符串。
 * `chain_proxy`、`chain_relay`：默认 false，同一订阅不可同时为 true；WebUI 的落地、线路角色分别映射到这两个字段。
