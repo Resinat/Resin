@@ -190,6 +190,7 @@ func (contractRuntimeStats) EgressIPCount() int { return 6 }
 func (contractRuntimeStats) UniqueHealthyEgressIPCount() int {
 	return 4
 }
+func (contractRuntimeStats) BlockedEgressIPCount() int { return 0 }
 
 func (s contractRuntimeStats) LeaseCountsByPlatform() map[string]int {
 	return map[string]int{s.platformID: 0}

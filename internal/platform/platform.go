@@ -135,9 +135,17 @@ func (p *Platform) evaluateNode(
 		return false
 	}
 
-	// 3. Egress IP must be known.
+	// 3. Egress IP must be known and not globally blocked.
 	egressIP := entry.GetEgressIP()
 	if !egressIP.IsValid() {
+		return false
+	}
+	if IsEgressIPBlocked(egressIP) {
+		return false
+	}
+
+	// 3.1 Global region blocklist (whitelisted IPs bypass).
+	if HasBlockedRegions() && !IsEgressIPAllowed(egressIP) && IsRegionBlocked(entry.GetRegion(geoLookup)) {
 		return false
 	}
 

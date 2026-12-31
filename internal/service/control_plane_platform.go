@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/Resinat/Resin/internal/model"
 	"github.com/Resinat/Resin/internal/node"
 	"github.com/Resinat/Resin/internal/platform"
+	"github.com/Resinat/Resin/internal/riskcheck"
 	"github.com/Resinat/Resin/internal/state"
 )
 
@@ -602,6 +604,15 @@ type NodeSummary struct {
 	FailureCount                     int       `json:"failure_count"`
 	EgressIP                         string    `json:"egress_ip,omitempty"`
 	Region                           string    `json:"region,omitempty"`
+	GloballyAllowed                  bool      `json:"globally_allowed"`
+	GloballyBlocked                  bool      `json:"globally_blocked"`
+	BlockedReason                    string    `json:"blocked_reason,omitempty"`
+	RoutablePlatformIDs              []string  `json:"routable_platform_ids,omitempty"`
+	IPRiskScore                      *int      `json:"ip_risk_score,omitempty"`
+	IPRiskLevel                      string    `json:"ip_risk_level,omitempty"`
+	IPRiskRegion                     string    `json:"ip_risk_region,omitempty"`
+	IPRiskTags                       []string  `json:"ip_risk_tags,omitempty"`
+	IPRiskBlacklists                 []string  `json:"ip_risk_blacklists,omitempty"`
 	LastEgressUpdate                 string    `json:"last_egress_update,omitempty"`
 	LastLatencyProbeAttempt          string    `json:"last_latency_probe_attempt,omitempty"`
 	LastAuthorityLatencyProbeAttempt string    `json:"last_authority_latency_probe_attempt,omitempty"`
@@ -637,6 +648,17 @@ func (s *ControlPlaneService) nodeEntryToSummary(h node.Hash, entry *node.NodeEn
 	if s != nil && s.Pool != nil {
 		ns.Enabled = !s.Pool.IsNodeDisabled(h)
 		ns.DisplayTag = s.Pool.ResolveNodeDisplayTag(h)
+		var platIDs []string
+		s.Pool.RangePlatforms(func(plat *platform.Platform) bool {
+			if plat != nil && plat.View().Contains(h) {
+				platIDs = append(platIDs, plat.ID)
+			}
+			return true
+		})
+		if len(platIDs) > 0 {
+			sort.Strings(platIDs)
+			ns.RoutablePlatformIDs = platIDs
+		}
 	}
 	if ns.ChainProxy {
 		if ptr := entry.Outbound.Load(); ptr != nil {
@@ -663,6 +685,34 @@ func (s *ControlPlaneService) nodeEntryToSummary(h node.Hash, entry *node.NodeEn
 		ns.Region = entry.GetRegion(nil)
 		if s.GeoIP != nil {
 			ns.Region = entry.GetRegion(s.GeoIP.Lookup)
+		}
+		ns.GloballyAllowed = platform.IsEgressIPAllowed(egressIP)
+		if !ns.GloballyAllowed {
+			ipBlocked := platform.IsEgressIPBlocked(egressIP)
+			regionBlocked := platform.HasBlockedRegions() && platform.IsRegionBlocked(ns.Region)
+			if ipBlocked || regionBlocked {
+				ns.GloballyBlocked = true
+				if ipBlocked && regionBlocked {
+					ns.BlockedReason = "ip,region"
+				} else if ipBlocked {
+					ns.BlockedReason = "ip"
+				} else {
+					ns.BlockedReason = "region"
+				}
+			}
+		}
+		if s != nil && s.RiskScanner != nil {
+			if risk, ok := s.RiskScanner.Lookup(egressIP.Unmap().String()); ok {
+				score := risk.Score
+				ns.IPRiskScore = &score
+				ns.IPRiskLevel = risk.RiskLevel
+				ns.IPRiskRegion = risk.CountryCode
+				ns.IPRiskTags = risk.Tags
+				ns.IPRiskBlacklists = risk.Blacklists
+			}
+		}
+		if asnInfo, ok := riskcheck.LookupOpenASN(egressIP); ok {
+			ns.IPRiskTags = riskcheck.MergeTags(ns.IPRiskTags, asnInfo.Tags)
 		}
 	}
 

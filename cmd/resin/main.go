@@ -560,6 +560,20 @@ type runtimeStatsAdapter struct {
 	pool        *topology.GlobalNodePool
 	router      *routing.Router
 	authorities func() []string
+	geoLookup   func(netip.Addr) string
+}
+
+func (a *runtimeStatsAdapter) isEntryGloballyBlocked(entry *node.NodeEntry, ip netip.Addr) bool {
+	if platform.IsEgressIPAllowed(ip) {
+		return false
+	}
+	if platform.IsEgressIPBlocked(ip) {
+		return true
+	}
+	if platform.HasBlockedRegions() && platform.IsRegionBlocked(entry.GetRegion(a.geoLookup)) {
+		return true
+	}
+	return false
 }
 
 func (a *runtimeStatsAdapter) TotalNodes() int { return a.pool.Size() }
@@ -579,7 +593,7 @@ func (a *runtimeStatsAdapter) HealthyNodes() int {
 func (a *runtimeStatsAdapter) EgressIPCount() int {
 	seen := make(map[netip.Addr]struct{})
 	a.pool.RangeNodes(func(_ node.Hash, entry *node.NodeEntry) bool {
-		if ip := entry.GetEgressIP(); ip.IsValid() {
+		if ip := entry.GetEgressIP(); ip.IsValid() && !a.isEntryGloballyBlocked(entry, ip) {
 			seen[ip] = struct{}{}
 		}
 		return true
@@ -594,7 +608,22 @@ func (a *runtimeStatsAdapter) UniqueHealthyEgressIPCount() int {
 		if !isHealthyAndEnabled(entry) {
 			return true
 		}
-		if ip := entry.GetEgressIP(); ip.IsValid() {
+		if ip := entry.GetEgressIP(); ip.IsValid() && !a.isEntryGloballyBlocked(entry, ip) {
+			seen[ip] = struct{}{}
+		}
+		return true
+	})
+	return len(seen)
+}
+
+func (a *runtimeStatsAdapter) BlockedEgressIPCount() int {
+	seen := make(map[netip.Addr]struct{})
+	isHealthyAndEnabled := a.pool.MakeHealthyAndEnabledEvaluator()
+	a.pool.RangeNodes(func(_ node.Hash, entry *node.NodeEntry) bool {
+		if !isHealthyAndEnabled(entry) {
+			return true
+		}
+		if ip := entry.GetEgressIP(); ip.IsValid() && a.isEntryGloballyBlocked(entry, ip) {
 			seen[ip] = struct{}{}
 		}
 		return true
