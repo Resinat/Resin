@@ -126,6 +126,37 @@ func NewServerWithAddress(
 		authed.Handle("GET /api/v1/geoip/lookup", HandleGeoIPLookup(cp))
 		authed.Handle("POST /api/v1/geoip/lookup", HandleGeoIPLookupPost(cp))
 		authed.Handle("POST /api/v1/geoip/actions/update-now", HandleGeoIPUpdate(cp))
+
+		// Blocked & Allowed Egress IPs (Node Guard).
+		authed.Handle("GET /api/v1/blacklist/status", HandleGetBlacklistStatus(cp))
+		authed.Handle("PUT /api/v1/blacklist/status", HandleSetBlacklistStatus(cp))
+		authed.Handle("GET /api/v1/blocked-ips", HandleListBlockedIPs(cp))
+		authed.Handle("POST /api/v1/blocked-ips", HandleAddBlockedIPs(cp))
+		authed.Handle("PUT /api/v1/blocked-ips", HandleReplaceBlockedIPs(cp))
+		authed.Handle("POST /api/v1/blocked-ips/actions/clear", HandleClearBlockedIPs(cp))
+		authed.Handle("DELETE /api/v1/blocked-ips/{entry...}", HandleDeleteBlockedIP(cp))
+		authed.Handle("GET /api/v1/allowed-ips", HandleListAllowedIPs(cp))
+		authed.Handle("POST /api/v1/allowed-ips", HandleAddAllowedIPs(cp))
+		authed.Handle("POST /api/v1/allowed-ips/actions/clear", HandleClearAllowedIPs(cp))
+		authed.Handle("DELETE /api/v1/allowed-ips/{entry...}", HandleDeleteAllowedIP(cp))
+		authed.Handle("GET /api/v1/blocked-regions", HandleListBlockedRegions(cp))
+		authed.Handle("PUT /api/v1/blocked-regions", HandleReplaceBlockedRegions(cp))
+
+		// Automatic High-Risk IP Scanner.
+		authed.Handle("GET /api/v1/risk-check/config", HandleGetRiskCheckConfig(cp))
+		authed.Handle("PUT /api/v1/risk-check/config", HandleUpdateRiskCheckConfig(cp))
+		authed.Handle("POST /api/v1/risk-check/actions/scan-now", HandleTriggerRiskCheckScan(cp))
+		authed.Handle("POST /api/v1/risk-check/actions/check-ip", HandleCheckRiskIPNow(cp))
+		authed.Handle("GET /api/v1/risk-check/results", HandleListRiskCheckResults(cp))
+		authed.Handle("GET /api/v1/risk-check/blocklists/status", HandleGetBlocklistsStatus(cp))
+		authed.Handle("POST /api/v1/risk-check/blocklists/actions/update-now", HandleRefreshBlocklistsNow(cp))
+		authed.Handle("GET /api/v1/risk-check/openasn/status", HandleGetOpenASNStatus(cp))
+		authed.Handle("POST /api/v1/risk-check/openasn/actions/update-now", HandleRefreshOpenASNNow(cp))
+		authed.Handle("GET /api/v1/risk-check/residential-asn/status", HandleGetResidentialASNStatus(cp))
+		authed.Handle("POST /api/v1/risk-check/residential-asn/actions/update-now", HandleRefreshResidentialASNNow(cp))
+		authed.Handle("GET /api/v1/residential-platforms/config", HandleGetResidentialPlatformsConfig(cp))
+		authed.Handle("PUT /api/v1/residential-platforms/config", HandleUpdateResidentialPlatformsConfig(cp))
+		authed.Handle("POST /api/v1/residential-platforms/actions/sync-now", HandleSyncResidentialPlatformsNow(cp))
 	}
 
 	// Request log endpoints (always registered if repo is available).

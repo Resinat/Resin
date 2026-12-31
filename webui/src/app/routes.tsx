@@ -1,6 +1,7 @@
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
 import { LoginPage } from "../features/auth/LoginPage";
+import { BlockedIPsPage } from "../features/blockedIPs/BlockedIPsPage";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
 import { EndpointsPage } from "../features/endpoints/EndpointsPage";
 import { GeoIPPage } from "../features/geoip/GeoIPPage";
@@ -41,6 +42,7 @@ export function AppRoutes() {
         <Route path="/request-logs" element={<RequestLogsPage />} />
         <Route path="/resources" element={<GeoIPPage />} />
         <Route path="/system-config" element={<SystemConfigPage />} />
+        <Route path="/blocked-ips" element={<BlockedIPsPage />} />
       </Route>
 
       <Route path="*" element={<Navigate to="/dashboard" replace />} />

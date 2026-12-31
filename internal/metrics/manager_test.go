@@ -19,6 +19,7 @@ func (managerTestRuntimeStats) EgressIPCount() int { return 3 }
 func (managerTestRuntimeStats) UniqueHealthyEgressIPCount() int {
 	return 2
 }
+func (managerTestRuntimeStats) BlockedEgressIPCount() int { return 0 }
 
 func (p managerTestRuntimeStats) LeaseCountsByPlatform() map[string]int {
 	out := make(map[string]int, len(p.counts))

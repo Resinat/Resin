@@ -487,6 +487,7 @@ async function getSnapshotNodePool(): Promise<SnapshotNodePool> {
     healthy_nodes: toNumber(data.healthy_nodes),
     egress_ip_count: toNumber(data.egress_ip_count),
     healthy_egress_ip_count: toNumber(data.healthy_egress_ip_count),
+    blocked_egress_ip_count: toNumber(data.blocked_egress_ip_count),
   };
 }
 

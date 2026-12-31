@@ -11,6 +11,7 @@ import {
   Rss,
   Server,
   Settings,
+  ShieldBan,
 } from "lucide-react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import { motion } from "framer-motion";
@@ -35,6 +36,7 @@ const navItems: NavItem[] = [
   { label: "节点池", path: "/nodes", icon: Network },
   { label: "接入点", path: "/endpoints", icon: Cable },
   { label: "请求头规则", path: "/rules", icon: Regex },
+  { label: "节点守卫", path: "/blocked-ips", icon: ShieldBan },
   { label: "请求日志", path: "/request-logs", icon: Logs },
   { label: "资源", path: "/resources", icon: Database },
   { label: "系统配置", path: "/system-config", icon: Settings },

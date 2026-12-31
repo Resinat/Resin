@@ -100,6 +100,7 @@ export type SnapshotNodePool = {
   healthy_nodes: number;
   egress_ip_count: number;
   healthy_egress_ip_count: number;
+  blocked_egress_ip_count: number;
 };
 
 export type SnapshotPlatformNodePool = {

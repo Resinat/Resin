@@ -21,6 +21,7 @@ type RuntimeStatsProvider interface {
 	HealthyNodes() int
 	EgressIPCount() int
 	UniqueHealthyEgressIPCount() int
+	BlockedEgressIPCount() int
 	LeaseCountsByPlatform() map[string]int
 	RoutableNodeCount(platformID string) (int, bool)
 	PlatformEgressIPCount(platformID string) (int, bool)

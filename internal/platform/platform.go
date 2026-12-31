@@ -135,9 +135,17 @@ func (p *Platform) evaluateNode(
 		return false
 	}
 
-	// 3. Egress IP must be known.
+	// 3. Egress IP must be known and not globally blocked.
 	egressIP := entry.GetEgressIP()
 	if !egressIP.IsValid() {
+		return false
+	}
+	if IsEgressIPBlocked(egressIP) {
+		return false
+	}
+
+	// 3.1 Global region blocklist (whitelisted IPs bypass).
+	if HasBlockedRegions() && !IsEgressIPAllowed(egressIP) && IsRegionBlocked(entry.GetRegion(geoLookup)) {
 		return false
 	}
 
@@ -147,6 +155,11 @@ func (p *Platform) evaluateNode(
 		if !MatchRegionFilter(region, p.RegionFilters) {
 			return false
 		}
+	}
+
+	// 4.1 Residential/home-broadband platform filter (e.g. hk_home, us_home).
+	if IsResidentialPlatformName(p.Name) && !IsEgressIPQualifiedResidential(egressIP) {
+		return false
 	}
 
 	// 5. Has at least one latency record.
