@@ -20,6 +20,7 @@ import (
 	"github.com/Resinat/Resin/internal/metrics"
 	"github.com/Resinat/Resin/internal/netutil"
 	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/platform"
 	"github.com/Resinat/Resin/internal/proxy"
 	"github.com/Resinat/Resin/internal/requestlog"
 	"github.com/Resinat/Resin/internal/routing"
@@ -57,6 +58,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("persistence bootstrap: %w", err)
 	}
+	platform.InitPlatformDialRetry(envCfg.StateDir)
 	log.Println("Persistence bootstrap complete")
 
 	app, err := newResinApp(envCfg, engine)
