@@ -252,7 +252,7 @@ func (s *SubscriptionScheduler) UpdateSubscription(sub *subscription.Subscriptio
 			mergedManagedNodes = subscription.NewManagedNodes()
 			old.RangeNodes(func(h node.Hash, oldNode subscription.ManagedNode) bool {
 				if oldNode.Evicted {
-					mergedManagedNodes.StoreNode(h, oldNode)
+					// Only hashes still in the source inherit eviction below.
 					return true
 				}
 				if entry, ok := s.pool.GetEntry(h); ok && !shouldRemoveUnhealthyNodeForIncrementalMode(entry) {

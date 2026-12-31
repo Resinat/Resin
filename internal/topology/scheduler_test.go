@@ -353,6 +353,29 @@ func TestScheduler_UpdateSubscription_KeepEvictedDoesNotReAddToPool(t *testing.T
 	}
 }
 
+func TestScheduler_IncrementalRefreshDropsOnlyMissingEvictions(t *testing.T) {
+	mgr := NewSubscriptionManager()
+	sub := subscription.NewSubscription("s1", "TestSub", "http://example.com", true, true)
+	sub.SetIncrementalAliveNodes(true)
+	mgr.Register(sub)
+	pool := newTestPool(mgr)
+
+	raw := `{"type":"shadowsocks","tag":"current","server":"192.0.2.1","server_port":443}`
+	current := node.HashFromRawOptions([]byte(raw))
+	missing := node.Hash{42}
+	sub.ManagedNodes().StoreNode(current, subscription.ManagedNode{Evicted: true})
+	sub.ManagedNodes().StoreNode(missing, subscription.ManagedNode{Evicted: true})
+	sched := newTestScheduler(mgr, pool, makeMockFetcher(makeSubscriptionJSON(raw), nil))
+	sched.UpdateSubscription(sub)
+
+	if _, ok := sub.ManagedNodes().LoadNode(missing); ok {
+		t.Fatal("retained an eviction for a node no longer in the source")
+	}
+	if n, ok := sub.ManagedNodes().LoadNode(current); !ok || !n.Evicted || pool.Size() != 0 {
+		t.Fatal("refresh must keep excluding the evicted node still in the source")
+	}
+}
+
 func TestScheduler_UpdateSubscription_IncrementalAliveModeKeepsHealthyOldNodes(t *testing.T) {
 	subMgr := NewSubscriptionManager()
 	sub := subscription.NewSubscription("s1", "TestSub", "http://example.com", true, false)
