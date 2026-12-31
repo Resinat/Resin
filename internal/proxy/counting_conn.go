@@ -4,6 +4,9 @@ import (
 	"net"
 	"sync/atomic"
 	"time"
+
+	"github.com/Resinat/Resin/internal/node"
+	"github.com/Resinat/Resin/internal/outbound"
 )
 
 // trafficFlushThreshold is the byte count at which a countingConn emits
@@ -27,12 +30,60 @@ type MetricsEventSink interface {
 	OnConnectionLifecycle(direction ConnectionDirection, op ConnectionOp)
 }
 
+// TrafficAttribution identifies optional dimensions associated with a
+// connection's traffic delta. Empty fields mean that dimension is not
+// attributed at the connection layer (e.g., pooled HTTP transports share
+// connections across platforms, so platform traffic is attributed per request).
+type TrafficAttribution struct {
+	PlatformID      string
+	SubscriptionIDs []string
+}
+
+// AttributedMetricsEventSink is an optional extension of MetricsEventSink that
+// receives traffic deltas tagged with platform and/or subscription attribution.
+type AttributedMetricsEventSink interface {
+	OnAttributedTrafficDelta(ingressBytes, egressBytes int64, attr TrafficAttribution)
+}
+
+type nodeSubscriptionResolver interface {
+	ResolveNodePrimarySubscriptionID(hash node.Hash) string
+}
+
+func resolveTrafficSubscriptionsFromFn(resolve func(node.Hash) string, exitHash, relayHash node.Hash) []string {
+	if resolve == nil {
+		return nil
+	}
+	var subs []string
+	if exitHash != node.Zero {
+		if sid := resolve(exitHash); sid != "" {
+			subs = append(subs, sid)
+		}
+	}
+	if relayHash != node.Zero {
+		if sid := resolve(relayHash); sid != "" {
+			if len(subs) == 0 || subs[0] != sid {
+				subs = append(subs, sid)
+			}
+		}
+	}
+	return subs
+}
+
+func resolveTrafficSubscriptions(pool outbound.PoolAccessor, exitHash, relayHash node.Hash) []string {
+	resolver, ok := pool.(nodeSubscriptionResolver)
+	if !ok || resolver == nil {
+		return nil
+	}
+	return resolveTrafficSubscriptionsFromFn(resolver.ResolveNodePrimarySubscriptionID, exitHash, relayHash)
+}
+
 // countingConn wraps a net.Conn, counting bytes read/written.
 // Flushes a traffic delta every trafficFlushThreshold bytes
 // and on Close (for the remainder).
 type countingConn struct {
 	net.Conn
 	sink MetricsEventSink
+	attr TrafficAttribution
 
 	pendingRead  atomic.Int64
 	pendingWrite atomic.Int64
@@ -41,9 +92,14 @@ type countingConn struct {
 }
 
 func newCountingConn(conn net.Conn, sink MetricsEventSink) *countingConn {
+	return newAttributedCountingConn(conn, sink, TrafficAttribution{})
+}
+
+func newAttributedCountingConn(conn net.Conn, sink MetricsEventSink, attr TrafficAttribution) *countingConn {
 	return &countingConn{
 		Conn: conn,
 		sink: sink,
+		attr: attr,
 	}
 }
 
@@ -95,7 +151,11 @@ func (c *countingConn) flushPendingTraffic() {
 	pendR := c.pendingRead.Swap(0)
 	pendW := c.pendingWrite.Swap(0)
 	if pendR > 0 || pendW > 0 {
-		c.sink.OnTrafficDelta(pendR, pendW)
+		if attributedSink, ok := c.sink.(AttributedMetricsEventSink); ok {
+			attributedSink.OnAttributedTrafficDelta(pendR, pendW, c.attr)
+		} else {
+			c.sink.OnTrafficDelta(pendR, pendW)
+		}
 	}
 }
 

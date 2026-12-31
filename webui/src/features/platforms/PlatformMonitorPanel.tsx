@@ -9,17 +9,21 @@ import { Select } from "../../components/ui/Select";
 import { useI18n } from "../../i18n";
 import { getCurrentLocale, isEnglishLocale } from "../../i18n/locale";
 import { apiRequest } from "../../lib/api-client";
+import { formatBytes } from "../../lib/bytes";
 import { formatApiErrorMessage } from "../../lib/error-message";
+import { getTrafficSummary, TRAFFIC_SUMMARY_RANGE_OPTIONS } from "../dashboard/api";
 import type {
   HistoryAccessLatencyResponse,
   HistoryLeaseLifetimeResponse,
   HistoryRequestsItem,
   HistoryResponse,
+  HistoryTrafficItem,
   LatencyBucket,
   RealtimeLeasesResponse,
   SnapshotNodeLatencyDistribution,
   SnapshotPlatformNodePool,
   TimeWindow,
+  TrafficSummaryRangeKey,
 } from "../dashboard/types";
 import type { Platform } from "./types";
 
@@ -32,6 +36,7 @@ type RangeOption = {
 };
 
 type PlatformHistoryBundle = {
+  traffic: HistoryResponse<HistoryTrafficItem>;
   requests: HistoryResponse<HistoryRequestsItem>;
   accessLatency: HistoryAccessLatencyResponse;
   leaseLifetime: HistoryLeaseLifetimeResponse;
@@ -84,6 +89,7 @@ const MAX_TREND_POINTS = 360;
 const MAX_HISTOGRAM_BUCKETS = 120;
 const METRICS_BASE = "/api/v1/metrics";
 const EMPTY_REALTIME_ITEMS: RealtimeLeasesResponse["items"] = [];
+const EMPTY_HISTORY_TRAFFIC_ITEMS: HistoryResponse<HistoryTrafficItem>["items"] = [];
 const EMPTY_HISTORY_REQUEST_ITEMS: HistoryResponse<HistoryRequestsItem>["items"] = [];
 const EMPTY_ACCESS_LATENCY_ITEMS: HistoryAccessLatencyResponse["items"] = [];
 const EMPTY_LEASE_LIFETIME_ITEMS: HistoryLeaseLifetimeResponse["items"] = [];
@@ -419,6 +425,26 @@ async function fetchPlatformRealtimeLeases(platformId: string, window: TimeWindo
   return normalizeRealtimeLeasesResponse(data);
 }
 
+async function fetchPlatformHistoryTraffic(
+  platformId: string,
+  window: TimeWindow,
+): Promise<HistoryResponse<HistoryTrafficItem>> {
+  const raw = await apiRequest<HistoryResponse<HistoryTrafficItem>>(
+    withWindow(`${METRICS_BASE}/history/traffic`, window, { platform_id: platformId }),
+  );
+  return {
+    bucket_seconds: toNumber(raw.bucket_seconds),
+    items: Array.isArray(raw.items)
+      ? raw.items.map((item) => ({
+          bucket_start: toString(item.bucket_start),
+          bucket_end: toString(item.bucket_end),
+          ingress_bytes: toNumber(item.ingress_bytes),
+          egress_bytes: toNumber(item.egress_bytes),
+        }))
+      : [],
+  };
+}
+
 async function fetchPlatformHistoryRequests(
   platformId: string,
   window: TimeWindow,
@@ -691,6 +717,19 @@ function LatencyHistogram({ buckets, emptyText }: LatencyHistogramProps) {
 export function PlatformMonitorPanel({ platform }: { platform: Platform }) {
   const { locale, t } = useI18n();
   const [rangeKey, setRangeKey] = useState<RangeKey>("6h");
+  const [trafficSummaryRange, setTrafficSummaryRange] = useState<TrafficSummaryRangeKey>("24h");
+
+  const trafficSummaryQuery = useQuery({
+    queryKey: ["metrics-traffic-summary", trafficSummaryRange],
+    queryFn: () => getTrafficSummary(trafficSummaryRange),
+    refetchInterval: 30_000,
+    placeholderData: (previous) => previous,
+  });
+
+  const platformTrafficSummary = useMemo(
+    () => trafficSummaryQuery.data?.platforms.find((item) => item.platform_id === platform.id),
+    [trafficSummaryQuery.data, platform.id],
+  );
 
   const realtimeQuery = useQuery({
     queryKey: ["platform-monitor", "realtime-leases", platform.id, rangeKey],
@@ -709,12 +748,14 @@ export function PlatformMonitorPanel({ platform }: { platform: Platform }) {
     queryKey: ["platform-monitor", "history", platform.id, rangeKey],
     queryFn: async () => {
       const window = getTimeWindow(rangeKey);
-      const [requests, accessLatency, leaseLifetime] = await Promise.all([
+      const [traffic, requests, accessLatency, leaseLifetime] = await Promise.all([
+        fetchPlatformHistoryTraffic(platform.id, window),
         fetchPlatformHistoryRequests(platform.id, window),
         fetchPlatformHistoryAccessLatency(platform.id, window),
         fetchPlatformHistoryLeaseLifetime(platform.id, window),
       ]);
       return {
+        traffic,
         requests,
         accessLatency,
         leaseLifetime,
@@ -723,6 +764,7 @@ export function PlatformMonitorPanel({ platform }: { platform: Platform }) {
     refetchInterval: (query) => {
       const data = query.state.data as PlatformHistoryBundle | undefined;
       return historyRefreshMs([
+        data?.traffic.bucket_seconds,
         data?.requests.bucket_seconds,
         data?.accessLatency.bucket_seconds,
         data?.leaseLifetime.bucket_seconds,
@@ -759,6 +801,12 @@ export function PlatformMonitorPanel({ platform }: { platform: Platform }) {
   const sortedRealtimeItems = useMemo(
     () => sortTimeSeriesByTimestamp(realtimeItems, (item) => item.ts),
     [realtimeItems],
+  );
+
+  const trafficItems = historyQuery.data?.traffic.items ?? EMPTY_HISTORY_TRAFFIC_ITEMS;
+  const sortedTrafficItems = useMemo(
+    () => sortTimeSeriesByTimestamp(trafficItems, (item) => item.bucket_start),
+    [trafficItems],
   );
 
   const requestsItems = historyQuery.data?.requests.items ?? EMPTY_HISTORY_REQUEST_ITEMS;
@@ -798,6 +846,14 @@ export function PlatformMonitorPanel({ platform }: { platform: Platform }) {
       active_leases: item.active_leases,
     }));
   }, [sortedRealtimeItems, locale]);
+
+  const trafficTrendData = useMemo(() => {
+    return downsampleArray(sortedTrafficItems, MAX_TREND_POINTS).map((item) => ({
+      label: formatClock(item.bucket_start),
+      ingress_bytes: item.ingress_bytes,
+      egress_bytes: item.egress_bytes,
+    }));
+  }, [sortedTrafficItems]);
 
   const requestTrendData = useMemo(() => {
     return downsampleArray(sortedRequestsItems, MAX_TREND_POINTS).map((item) => ({
@@ -907,6 +963,47 @@ export function PlatformMonitorPanel({ platform }: { platform: Platform }) {
       </div>
 
       <div className="platform-monitor-grid">
+        <Card className="dashboard-panel platform-monitor-span-2">
+          <div className="traffic-summary-header">
+            <div className="dashboard-panel-header">
+              <h3>{t("平台流量消耗")}</h3>
+              <p>{t("窗口内下载 / 上传流量趋势与周期累计")}</p>
+            </div>
+            <div className="traffic-summary-controls">
+              <div className="traffic-summary-totals">
+                <span>
+                  {t("周期合计")} <b>{formatBytes(platformTrafficSummary?.total_bytes ?? 0)}</b>
+                </span>
+                <span className="traffic-summary-dir">
+                  ↓ {formatBytes(platformTrafficSummary?.ingress_bytes ?? 0)} · ↑{" "}
+                  {formatBytes(platformTrafficSummary?.egress_bytes ?? 0)}
+                </span>
+              </div>
+              <Select
+                aria-label={t("流量统计周期")}
+                value={trafficSummaryRange}
+                onChange={(event) => setTrafficSummaryRange(event.target.value as TrafficSummaryRangeKey)}
+              >
+                {TRAFFIC_SUMMARY_RANGE_OPTIONS.map((option) => (
+                  <option key={option.key} value={option.key}>
+                    {t(option.label)}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          </div>
+          <TrendLineChart
+            data={trafficTrendData}
+            emptyText={t("暂无平台流量统计数据")}
+            yTickFormatter={formatBytes}
+            tooltipValueFormatter={formatBytes}
+            lines={[
+              { dataKey: "ingress_bytes", name: t("下载流量"), color: "#2068f6" },
+              { dataKey: "egress_bytes", name: t("上传流量"), color: "#0f9d8b" },
+            ]}
+          />
+        </Card>
+
         <Card className="dashboard-panel">
           <div className="dashboard-panel-header">
             <h3>{t("活跃租约趋势")}</h3>

@@ -304,6 +304,7 @@ func (a *resinApp) initObservability() error {
 		LeasesIntervalSec:           metricsCfg.LeasesIntervalSec,
 		RuntimeStats: &runtimeStatsAdapter{
 			pool:   a.topoRuntime.pool,
+			subMgr: a.topoRuntime.subManager,
 			router: a.topoRuntime.router,
 			authorities: func() []string {
 				return runtimeConfigSnapshot(a.runtimeCfg).LatencyAuthorities
@@ -411,6 +412,7 @@ func (a *resinApp) buildNetworkServers(engine *state.StateEngine) error {
 	if a.transportPool == nil {
 		a.transportPool = proxy.NewOutboundTransportPool(outboundTransportCfg)
 	}
+	a.transportPool.SetSubscriptionResolver(a.topoRuntime.pool.ResolveNodePrimarySubscriptionID)
 
 	forwardProxy := proxy.NewForwardProxy(proxy.ForwardProxyConfig{
 		ProxyToken:        a.envCfg.ProxyToken,

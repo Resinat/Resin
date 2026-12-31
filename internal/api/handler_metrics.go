@@ -55,6 +55,23 @@ func ensureMetricsPlatformExists(mgr *metrics.Manager, w http.ResponseWriter, pl
 	return true
 }
 
+func ensureMetricsSubscriptionExists(mgr *metrics.Manager, w http.ResponseWriter, subscriptionID string) bool {
+	stats := mgr.RuntimeStats()
+	if stats == nil {
+		WriteError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "subscription stats not available")
+		return false
+	}
+	checker, ok := stats.(metrics.SubscriptionExistenceChecker)
+	if !ok {
+		return true
+	}
+	if !checker.SubscriptionExists(subscriptionID) {
+		WriteError(w, http.StatusNotFound, "NOT_FOUND", "subscription not found")
+		return false
+	}
+	return true
+}
+
 func rejectUnsupportedPlatformDimension(w http.ResponseWriter, r *http.Request) bool {
 	if _, ok := r.URL.Query()["platform_id"]; ok {
 		WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "platform_id is not supported for this endpoint")
@@ -233,9 +250,15 @@ func HandleRealtimeLeases(mgr *metrics.Manager) http.Handler {
 // ========================================================================
 
 // HandleHistoryTraffic handles GET /api/v1/metrics/history/traffic.
+// Supports optional platform_id OR subscription_id (mutually exclusive); when
+// neither is provided, returns global traffic buckets.
 func HandleHistoryTraffic(mgr *metrics.Manager) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if rejectUnsupportedPlatformDimension(w, r) {
+		q := r.URL.Query()
+		platformID := q.Get("platform_id")
+		subscriptionID := q.Get("subscription_id")
+		if platformID != "" && subscriptionID != "" {
+			WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "platform_id and subscription_id are mutually exclusive")
 			return
 		}
 		from, to, ok := parseMetricsTimeRange(w, r)
@@ -243,7 +266,24 @@ func HandleHistoryTraffic(mgr *metrics.Manager) http.Handler {
 			return
 		}
 
-		rows, err := mgr.QueryHistoryTraffic(from.Unix(), to.Unix())
+		var (
+			rows []metrics.TrafficBucketRow
+			err  error
+		)
+		switch {
+		case platformID != "":
+			if !ensureMetricsPlatformExists(mgr, w, platformID) {
+				return
+			}
+			rows, err = mgr.QueryHistoryPlatformTraffic(from.Unix(), to.Unix(), platformID)
+		case subscriptionID != "":
+			if !ensureMetricsSubscriptionExists(mgr, w, subscriptionID) {
+				return
+			}
+			rows, err = mgr.QueryHistorySubscriptionTraffic(from.Unix(), to.Unix(), subscriptionID)
+		default:
+			rows, err = mgr.QueryHistoryTraffic(from.Unix(), to.Unix())
+		}
 		if err != nil {
 			WriteError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 			return
@@ -258,10 +298,71 @@ func HandleHistoryTraffic(mgr *metrics.Manager) http.Handler {
 				"egress_bytes":  row.EgressBytes,
 			}
 		})
-		WriteJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"bucket_seconds": bucketSeconds,
 			"items":          items,
-		})
+		}
+		if platformID != "" {
+			resp["platform_id"] = platformID
+		}
+		if subscriptionID != "" {
+			resp["subscription_id"] = subscriptionID
+		}
+		WriteJSON(w, http.StatusOK, resp)
+	})
+}
+
+// HandleTrafficSummary handles GET /api/v1/metrics/summary/traffic.
+// When 'from' is omitted, aggregates across all persisted history (all-time).
+func HandleTrafficSummary(mgr *metrics.Manager) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		to := time.Now().UTC()
+		if v := q.Get("to"); v != "" {
+			t, err := time.Parse(time.RFC3339Nano, v)
+			if err != nil {
+				WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid 'to': expected RFC3339Nano")
+				return
+			}
+			to = t.UTC()
+		}
+
+		var (
+			fromUnix *int64
+			fromStr  string
+		)
+		if v := q.Get("from"); v != "" {
+			t, err := time.Parse(time.RFC3339Nano, v)
+			if err != nil {
+				WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid 'from': expected RFC3339Nano")
+				return
+			}
+			if !t.Before(to) {
+				WriteError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "'from' must be before 'to'")
+				return
+			}
+			sec := t.Unix()
+			fromUnix = &sec
+			fromStr = formatTimestamp(t)
+		}
+		toSec := to.Unix()
+		toUnix := &toSec
+
+		summary, err := mgr.QueryTrafficSummary(fromUnix, toUnix)
+		if err != nil {
+			WriteError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
+			return
+		}
+		resp := map[string]any{
+			"to":            formatTimestamp(to),
+			"global":        summary.Global,
+			"platforms":     summary.Platforms,
+			"subscriptions": summary.Subscriptions,
+		}
+		if fromStr != "" {
+			resp["from"] = fromStr
+		}
+		WriteJSON(w, http.StatusOK, resp)
 	})
 }
 

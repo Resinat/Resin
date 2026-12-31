@@ -28,27 +28,139 @@ func (m *Manager) QueryHistoryTraffic(fromUnix, toUnix int64) ([]TrafficBucketRo
 	}
 
 	currentBucketStart, currentIngress, currentEgress := m.bucket.SnapshotTraffic()
-	if bucketInRangeUnix(currentBucketStart, fromUnix, toUnix) {
-		merged := false
-		for i := range rows {
-			if rows[i].BucketStartUnix != currentBucketStart {
+	return mergeCurrentTrafficBucket(rows, currentBucketStart, currentIngress, currentEgress, fromUnix, toUnix), nil
+}
+
+func (m *Manager) QueryHistoryPlatformTraffic(fromUnix, toUnix int64, platformID string) ([]TrafficBucketRow, error) {
+	if err := m.prepareHistoryRead(time.Now()); err != nil {
+		return nil, err
+	}
+	rows, err := m.repo.QueryPlatformTraffic(fromUnix, toUnix, platformID)
+	if err != nil {
+		return nil, err
+	}
+
+	currentBucketStart, currentIngress, currentEgress := m.bucket.SnapshotPlatformTraffic(platformID)
+	return mergeCurrentTrafficBucket(rows, currentBucketStart, currentIngress, currentEgress, fromUnix, toUnix), nil
+}
+
+func (m *Manager) QueryHistorySubscriptionTraffic(fromUnix, toUnix int64, subscriptionID string) ([]TrafficBucketRow, error) {
+	if err := m.prepareHistoryRead(time.Now()); err != nil {
+		return nil, err
+	}
+	rows, err := m.repo.QuerySubscriptionTraffic(fromUnix, toUnix, subscriptionID)
+	if err != nil {
+		return nil, err
+	}
+
+	currentBucketStart, currentIngress, currentEgress := m.bucket.SnapshotSubscriptionTraffic(subscriptionID)
+	return mergeCurrentTrafficBucket(rows, currentBucketStart, currentIngress, currentEgress, fromUnix, toUnix), nil
+}
+
+func mergeCurrentTrafficBucket(
+	rows []TrafficBucketRow,
+	currentBucketStart, currentIngress, currentEgress int64,
+	fromUnix, toUnix int64,
+) []TrafficBucketRow {
+	if !bucketInRangeUnix(currentBucketStart, fromUnix, toUnix) {
+		return rows
+	}
+	merged := false
+	for i := range rows {
+		if rows[i].BucketStartUnix != currentBucketStart {
+			continue
+		}
+		rows[i].IngressBytes += currentIngress
+		rows[i].EgressBytes += currentEgress
+		merged = true
+		break
+	}
+	if !merged {
+		rows = append(rows, TrafficBucketRow{
+			BucketStartUnix: currentBucketStart,
+			IngressBytes:    currentIngress,
+			EgressBytes:     currentEgress,
+		})
+		sort.Slice(rows, func(i, j int) bool { return rows[i].BucketStartUnix < rows[j].BucketStartUnix })
+	}
+	return rows
+}
+
+func (m *Manager) QueryTrafficSummary(fromUnix, toUnix *int64) (TrafficSummary, error) {
+	if err := m.prepareHistoryRead(time.Now()); err != nil {
+		return TrafficSummary{}, err
+	}
+	summary, err := m.repo.QueryTrafficSummary(fromUnix, toUnix)
+	if err != nil {
+		return TrafficSummary{}, err
+	}
+
+	currentStart, curGlobal, curPlatforms, curSubs := m.bucket.SnapshotAllTraffic()
+	inRange := (fromUnix == nil || currentStart >= *fromUnix) && (toUnix == nil || currentStart <= *toUnix)
+	if inRange {
+		summary.Global.IngressBytes += curGlobal.IngressBytes
+		summary.Global.EgressBytes += curGlobal.EgressBytes
+		summary.Global.TotalBytes = summary.Global.IngressBytes + summary.Global.EgressBytes
+
+		pMap := make(map[string]PlatformTrafficSummary, len(summary.Platforms)+len(curPlatforms))
+		for _, item := range summary.Platforms {
+			pMap[item.PlatformID] = item
+		}
+		for pid, tr := range curPlatforms {
+			if pid == "" || (tr.IngressBytes == 0 && tr.EgressBytes == 0) {
 				continue
 			}
-			rows[i].IngressBytes += currentIngress
-			rows[i].EgressBytes += currentEgress
-			merged = true
-			break
+			item := pMap[pid]
+			item.PlatformID = pid
+			item.IngressBytes += tr.IngressBytes
+			item.EgressBytes += tr.EgressBytes
+			item.TotalBytes = item.IngressBytes + item.EgressBytes
+			pMap[pid] = item
 		}
-		if !merged {
-			rows = append(rows, TrafficBucketRow{
-				BucketStartUnix: currentBucketStart,
-				IngressBytes:    currentIngress,
-				EgressBytes:     currentEgress,
-			})
-			sort.Slice(rows, func(i, j int) bool { return rows[i].BucketStartUnix < rows[j].BucketStartUnix })
+		summary.Platforms = make([]PlatformTrafficSummary, 0, len(pMap))
+		for _, item := range pMap {
+			if item.TotalBytes > 0 {
+				summary.Platforms = append(summary.Platforms, item)
+			}
+		}
+
+		sMap := make(map[string]SubscriptionTrafficSummary, len(summary.Subscriptions)+len(curSubs))
+		for _, item := range summary.Subscriptions {
+			sMap[item.SubscriptionID] = item
+		}
+		for sid, tr := range curSubs {
+			if sid == "" || (tr.IngressBytes == 0 && tr.EgressBytes == 0) {
+				continue
+			}
+			item := sMap[sid]
+			item.SubscriptionID = sid
+			item.IngressBytes += tr.IngressBytes
+			item.EgressBytes += tr.EgressBytes
+			item.TotalBytes = item.IngressBytes + item.EgressBytes
+			sMap[sid] = item
+		}
+		summary.Subscriptions = make([]SubscriptionTrafficSummary, 0, len(sMap))
+		for _, item := range sMap {
+			if item.TotalBytes > 0 {
+				summary.Subscriptions = append(summary.Subscriptions, item)
+			}
 		}
 	}
-	return rows, nil
+
+	sort.Slice(summary.Platforms, func(i, j int) bool {
+		if summary.Platforms[i].TotalBytes != summary.Platforms[j].TotalBytes {
+			return summary.Platforms[i].TotalBytes > summary.Platforms[j].TotalBytes
+		}
+		return summary.Platforms[i].PlatformID < summary.Platforms[j].PlatformID
+	})
+	sort.Slice(summary.Subscriptions, func(i, j int) bool {
+		if summary.Subscriptions[i].TotalBytes != summary.Subscriptions[j].TotalBytes {
+			return summary.Subscriptions[i].TotalBytes > summary.Subscriptions[j].TotalBytes
+		}
+		return summary.Subscriptions[i].SubscriptionID < summary.Subscriptions[j].SubscriptionID
+	})
+
+	return summary, nil
 }
 
 func (m *Manager) QueryHistoryRequests(fromUnix, toUnix int64, platformID string) ([]RequestBucketRow, error) {

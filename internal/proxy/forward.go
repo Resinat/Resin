@@ -56,6 +56,9 @@ func NewForwardProxy(cfg ForwardProxyConfig) *ForwardProxy {
 	if transportPool == nil {
 		transportPool = NewOutboundTransportPool(transportCfg)
 	}
+	if resolver, ok := cfg.Pool.(nodeSubscriptionResolver); ok && resolver != nil && transportPool.subscriptionResolver() == nil {
+		transportPool.SetSubscriptionResolver(resolver.ResolveNodePrimarySubscriptionID)
+	}
 	return &ForwardProxy{
 		token:           cfg.ProxyToken,
 		router:          cfg.Router,

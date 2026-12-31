@@ -89,6 +89,8 @@ func (l *requestLifecycle) finish() {
 
 	durationNs := time.Since(l.startedAt).Nanoseconds()
 	l.finished.DurationNs = durationNs
+	l.finished.IngressBytes = l.log.IngressBytes
+	l.finished.EgressBytes = l.log.EgressBytes
 	l.log.DurationNs = durationNs
 	l.log.FirstByteDurationNs = l.firstByteDurationNs.Load()
 	l.events.EmitRequestFinished(l.finished)

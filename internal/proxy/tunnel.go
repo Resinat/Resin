@@ -124,7 +124,11 @@ func prepareConnectTunnel(
 	var upstreamBase net.Conn = rawConn
 	if deps.metricsSink != nil {
 		deps.metricsSink.OnConnectionLifecycle(ConnectionOutbound, ConnectionOpen)
-		upstreamBase = newCountingConn(rawConn, deps.metricsSink)
+		attr := TrafficAttribution{
+			PlatformID:      routed.Route.PlatformID,
+			SubscriptionIDs: resolveTrafficSubscriptions(deps.pool, nodeHashRaw, relayInfo.Hash),
+		}
+		upstreamBase = newAttributedCountingConn(rawConn, deps.metricsSink, attr)
 	}
 
 	upstreamConn := newTLSLatencyConn(upstreamBase, func(latency time.Duration) {

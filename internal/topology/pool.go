@@ -401,6 +401,66 @@ func (p *GlobalNodePool) ResolveNodeDisplayTag(hash node.Hash) string {
 	return ""
 }
 
+// ResolveNodePrimarySubscriptionID deterministically picks the canonical
+// subscription ID for a node hash, preferring enabled non-evicted subscriptions
+// (tie-breaking by CreatedAtNs then subscription ID, matching ResolveNodeDisplayTag).
+// Returns empty string when resolution is not possible.
+func (p *GlobalNodePool) ResolveNodePrimarySubscriptionID(hash node.Hash) string {
+	if p.subLookup == nil {
+		return ""
+	}
+
+	entry, ok := p.GetEntry(hash)
+	if !ok || entry == nil {
+		return ""
+	}
+	subIDs := entry.SubscriptionIDs()
+	if len(subIDs) == 0 {
+		return ""
+	}
+
+	pick := func(enabledOnly bool) (string, bool) {
+		bestFound := false
+		var bestCreatedAtNs int64
+		var bestSubID string
+
+		for _, subID := range subIDs {
+			sub := p.subLookup(subID)
+			if sub == nil {
+				continue
+			}
+			if enabledOnly && !sub.Enabled() {
+				continue
+			}
+			managed, ok := sub.ManagedNodes().LoadNode(hash)
+			if !ok || managed.Evicted {
+				continue
+			}
+
+			createdAtNs := sub.CreatedAtNs
+			if !bestFound ||
+				createdAtNs < bestCreatedAtNs ||
+				(createdAtNs == bestCreatedAtNs && subID < bestSubID) {
+				bestFound = true
+				bestCreatedAtNs = createdAtNs
+				bestSubID = subID
+			}
+		}
+		if !bestFound {
+			return "", false
+		}
+		return bestSubID, true
+	}
+
+	if subID, ok := pick(true); ok {
+		return subID
+	}
+	if subID, ok := pick(false); ok {
+		return subID
+	}
+	return ""
+}
+
 // IsNodeDisabled reports whether a node is disabled by subscription state:
 // all referencing subscriptions are disabled (or missing / not applicable).
 func (p *GlobalNodePool) IsNodeDisabled(hash node.Hash) bool {

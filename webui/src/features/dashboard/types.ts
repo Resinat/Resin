@@ -139,3 +139,27 @@ export type DashboardPlatformData = {
   snapshot_platform_node_pool: SnapshotPlatformNodePool;
   snapshot_latency_platform: SnapshotNodeLatencyDistribution;
 };
+
+export type TrafficSummaryRangeKey = "24h" | "7d" | "30d" | "all";
+
+export type TrafficTotals = {
+  ingress_bytes: number;
+  egress_bytes: number;
+  total_bytes: number;
+};
+
+export type PlatformTrafficSummary = TrafficTotals & {
+  platform_id: string;
+};
+
+export type SubscriptionTrafficSummary = TrafficTotals & {
+  subscription_id: string;
+};
+
+export type TrafficSummaryResponse = {
+  from?: string;
+  to: string;
+  global: TrafficTotals;
+  platforms: PlatformTrafficSummary[];
+  subscriptions: SubscriptionTrafficSummary[];
+};

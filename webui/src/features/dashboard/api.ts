@@ -19,6 +19,8 @@ import type {
   SnapshotNodePool,
   SnapshotPlatformNodePool,
   TimeWindow,
+  TrafficSummaryRangeKey,
+  TrafficSummaryResponse,
 } from "./types";
 
 const basePath = "/api/v1/metrics";
@@ -686,5 +688,71 @@ export async function getDashboardPlatformData(platformId: string, window: TimeW
     ...realtime,
     ...history,
     ...snapshot,
+  };
+}
+
+export const TRAFFIC_SUMMARY_RANGE_OPTIONS: ReadonlyArray<{ key: TrafficSummaryRangeKey; label: string }> = [
+  { key: "24h", label: "近 24 小时" },
+  { key: "7d", label: "近 7 天" },
+  { key: "30d", label: "近 30 天" },
+  { key: "all", label: "累计" },
+];
+
+function trafficSummaryRangeMs(rangeKey: TrafficSummaryRangeKey): number | null {
+  switch (rangeKey) {
+    case "24h":
+      return 24 * 60 * 60 * 1000;
+    case "7d":
+      return 7 * 24 * 60 * 60 * 1000;
+    case "30d":
+      return 30 * 24 * 60 * 60 * 1000;
+    case "all":
+      return null;
+  }
+}
+
+export async function getTrafficSummary(rangeKey: TrafficSummaryRangeKey): Promise<TrafficSummaryResponse> {
+  const to = new Date();
+  const query = new URLSearchParams({ to: to.toISOString() });
+  const durationMs = trafficSummaryRangeMs(rangeKey);
+  if (durationMs !== null) {
+    query.set("from", new Date(to.getTime() - durationMs).toISOString());
+  }
+
+  const raw = await apiRequest<TrafficSummaryResponse>(`${basePath}/summary/traffic?${query.toString()}`);
+  const globalIn = toNumber(raw.global?.ingress_bytes);
+  const globalOut = toNumber(raw.global?.egress_bytes);
+  return {
+    from: raw.from ? toString(raw.from) : undefined,
+    to: toString(raw.to),
+    global: {
+      ingress_bytes: globalIn,
+      egress_bytes: globalOut,
+      total_bytes: toNumber(raw.global?.total_bytes) || globalIn + globalOut,
+    },
+    platforms: Array.isArray(raw.platforms)
+      ? raw.platforms.map((item) => {
+          const ing = toNumber(item.ingress_bytes);
+          const egr = toNumber(item.egress_bytes);
+          return {
+            platform_id: toString(item.platform_id),
+            ingress_bytes: ing,
+            egress_bytes: egr,
+            total_bytes: toNumber(item.total_bytes) || ing + egr,
+          };
+        })
+      : [],
+    subscriptions: Array.isArray(raw.subscriptions)
+      ? raw.subscriptions.map((item) => {
+          const ing = toNumber(item.ingress_bytes);
+          const egr = toNumber(item.egress_bytes);
+          return {
+            subscription_id: toString(item.subscription_id),
+            ingress_bytes: ing,
+            egress_bytes: egr,
+            total_bytes: toNumber(item.total_bytes) || ing + egr,
+          };
+        })
+      : [],
   };
 }
