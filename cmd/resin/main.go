@@ -321,6 +321,16 @@ func newTopologyRuntime(
 		SubManager: subManager,
 		Pool:       pool,
 		Downloader: downloader,
+		OnSubUpdated: func(sub *subscription.Subscription) {
+			if sub == nil {
+				return
+			}
+			if sub.Userinfo() != nil {
+				engine.MarkSubscriptionUserinfo(sub.ID)
+			} else {
+				engine.MarkSubscriptionUserinfoDelete(sub.ID)
+			}
+		},
 		OnSubReenabledNode: func(hash node.Hash) {
 			outboundMgr.EnsureNodeOutbound(hash)
 			probeMgr.TriggerImmediateEgressProbe(hash)
@@ -384,6 +394,27 @@ func bootstrapTopology(
 		subManager.Register(sub)
 	}
 	log.Printf("Loaded %d subscriptions from state.db", len(dbSubs))
+
+	if userinfoRows, err := engine.LoadAllSubscriptionUserinfo(); err != nil {
+		log.Printf("Warning: load subscription userinfo: %v", err)
+	} else if len(userinfoRows) > 0 {
+		restored := 0
+		for _, row := range userinfoRows {
+			sub := subManager.Lookup(row.SubscriptionID)
+			if sub == nil {
+				continue
+			}
+			sub.SetUserinfo(&subscription.Userinfo{
+				Upload:      row.Upload,
+				Download:    row.Download,
+				Total:       row.Total,
+				Expire:      row.Expire,
+				UpdatedAtNs: row.UpdatedAtNs,
+			})
+			restored++
+		}
+		log.Printf("Restored %d subscription userinfo records from cache.db", restored)
+	}
 
 	dbPlats, err := engine.ListPlatforms()
 	if err != nil {
@@ -535,6 +566,24 @@ func newFlushReaders(
 				NodeHash:       key.NodeHash,
 				Tags:           append([]string(nil), managed.Tags...),
 				Evicted:        managed.Evicted,
+			}
+		},
+		ReadSubscriptionUserinfo: func(subID string) *model.SubscriptionUserinfo {
+			sub := subManager.Lookup(subID)
+			if sub == nil {
+				return nil
+			}
+			ui := sub.Userinfo()
+			if ui == nil {
+				return nil
+			}
+			return &model.SubscriptionUserinfo{
+				SubscriptionID: subID,
+				Upload:         ui.Upload,
+				Download:       ui.Download,
+				Total:          ui.Total,
+				Expire:         ui.Expire,
+				UpdatedAtNs:    ui.UpdatedAtNs,
 			}
 		},
 	}

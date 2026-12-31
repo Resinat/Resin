@@ -1,3 +1,11 @@
+export type SubscriptionUserinfo = {
+  upload: number;
+  download: number;
+  total: number;
+  expire?: string;
+  updated_at?: string;
+};
+
 export type Subscription = {
   id: string;
   name: string;
@@ -18,6 +26,7 @@ export type Subscription = {
   last_checked?: string;
   last_updated?: string;
   last_error?: string;
+  userinfo?: SubscriptionUserinfo;
 };
 
 export type PageResponse<T> = {

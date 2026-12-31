@@ -53,6 +53,10 @@ func RepairConsistency(stateDBPath string, cacheDB *sql.DB) error {
 		`DELETE FROM leases
 		 WHERE platform_id NOT IN (SELECT id FROM state_db.platforms)
 		    OR node_hash NOT IN (SELECT hash FROM nodes_static)`,
+
+		// 6. subscription_userinfo: orphan subscription
+		`DELETE FROM subscription_userinfo
+		 WHERE subscription_id NOT IN (SELECT id FROM state_db.subscriptions)`,
 	}
 
 	for i, s := range stmts {

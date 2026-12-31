@@ -126,3 +126,13 @@ type SubscriptionNodeKey struct {
 	SubscriptionID string
 	NodeHash       string
 }
+
+// SubscriptionUserinfo holds provider-reported traffic quota metadata cached for a subscription.
+type SubscriptionUserinfo struct {
+	SubscriptionID string `json:"subscription_id"`
+	Upload         int64  `json:"upload"`
+	Download       int64  `json:"download"`
+	Total          int64  `json:"total"`
+	Expire         int64  `json:"expire"`
+	UpdatedAtNs    int64  `json:"updated_at_ns"`
+}

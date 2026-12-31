@@ -20,11 +20,12 @@ type SubscriptionNodeDirtyKey = model.SubscriptionNodeKey
 // If a reader returns nil for a key marked OpUpsert, the key is
 // treated as a delete (the object was removed between mark and flush).
 type CacheReaders struct {
-	ReadNodeStatic       func(hash string) *model.NodeStatic
-	ReadNodeDynamic      func(hash string) *model.NodeDynamic
-	ReadNodeLatency      func(key NodeLatencyDirtyKey) *model.NodeLatency
-	ReadLease            func(key LeaseDirtyKey) *model.Lease
-	ReadSubscriptionNode func(key SubscriptionNodeDirtyKey) *model.SubscriptionNode
+	ReadNodeStatic           func(hash string) *model.NodeStatic
+	ReadNodeDynamic          func(hash string) *model.NodeDynamic
+	ReadNodeLatency          func(key NodeLatencyDirtyKey) *model.NodeLatency
+	ReadLease                func(key LeaseDirtyKey) *model.Lease
+	ReadSubscriptionNode     func(key SubscriptionNodeDirtyKey) *model.SubscriptionNode
+	ReadSubscriptionUserinfo func(subID string) *model.SubscriptionUserinfo
 }
 
 // StateEngine is the single write entry point for all persistence operations.
@@ -35,23 +36,25 @@ type StateEngine struct {
 	*StateRepo
 	*CacheRepo
 
-	dirtyNodesStatic       *DirtySet[string]
-	dirtyNodesDynamic      *DirtySet[string]
-	dirtyNodeLatency       *DirtySet[NodeLatencyDirtyKey]
-	dirtyLeases            *DirtySet[LeaseDirtyKey]
-	dirtySubscriptionNodes *DirtySet[SubscriptionNodeDirtyKey]
+	dirtyNodesStatic          *DirtySet[string]
+	dirtyNodesDynamic         *DirtySet[string]
+	dirtyNodeLatency          *DirtySet[NodeLatencyDirtyKey]
+	dirtyLeases               *DirtySet[LeaseDirtyKey]
+	dirtySubscriptionNodes    *DirtySet[SubscriptionNodeDirtyKey]
+	dirtySubscriptionUserinfo *DirtySet[string]
 }
 
 // newStateEngine creates a StateEngine with the given repos.
 func newStateEngine(stateRepo *StateRepo, cacheRepo *CacheRepo) *StateEngine {
 	return &StateEngine{
-		StateRepo:              stateRepo,
-		CacheRepo:              cacheRepo,
-		dirtyNodesStatic:       NewDirtySet[string](),
-		dirtyNodesDynamic:      NewDirtySet[string](),
-		dirtyNodeLatency:       NewDirtySet[NodeLatencyDirtyKey](),
-		dirtyLeases:            NewDirtySet[LeaseDirtyKey](),
-		dirtySubscriptionNodes: NewDirtySet[SubscriptionNodeDirtyKey](),
+		StateRepo:                 stateRepo,
+		CacheRepo:                 cacheRepo,
+		dirtyNodesStatic:          NewDirtySet[string](),
+		dirtyNodesDynamic:         NewDirtySet[string](),
+		dirtyNodeLatency:          NewDirtySet[NodeLatencyDirtyKey](),
+		dirtyLeases:               NewDirtySet[LeaseDirtyKey](),
+		dirtySubscriptionNodes:    NewDirtySet[SubscriptionNodeDirtyKey](),
+		dirtySubscriptionUserinfo: NewDirtySet[string](),
 	}
 }
 
@@ -82,6 +85,12 @@ func (e *StateEngine) MarkSubscriptionNode(subID, nodeHash string) {
 func (e *StateEngine) MarkSubscriptionNodeDelete(subID, nodeHash string) {
 	e.dirtySubscriptionNodes.MarkDelete(SubscriptionNodeDirtyKey{SubscriptionID: subID, NodeHash: nodeHash})
 }
+func (e *StateEngine) MarkSubscriptionUserinfo(subID string) {
+	e.dirtySubscriptionUserinfo.MarkUpsert(subID)
+}
+func (e *StateEngine) MarkSubscriptionUserinfoDelete(subID string) {
+	e.dirtySubscriptionUserinfo.MarkDelete(subID)
+}
 
 // DirtyCount returns the total number of dirty entries across all sets.
 func (e *StateEngine) DirtyCount() int {
@@ -89,7 +98,8 @@ func (e *StateEngine) DirtyCount() int {
 		e.dirtyNodesDynamic.Len() +
 		e.dirtyNodeLatency.Len() +
 		e.dirtyLeases.Len() +
-		e.dirtySubscriptionNodes.Len()
+		e.dirtySubscriptionNodes.Len() +
+		e.dirtySubscriptionUserinfo.Len()
 }
 
 // classifyDirtySet splits a drained dirty-set snapshot into upsert values and
@@ -101,6 +111,10 @@ func classifyDirtySet[K comparable, V any](
 ) (upserts []V, deletes []K) {
 	for key, op := range drained {
 		if op == OpDelete {
+			deletes = append(deletes, key)
+			continue
+		}
+		if reader == nil {
 			deletes = append(deletes, key)
 			continue
 		}
@@ -121,6 +135,7 @@ func (e *StateEngine) FlushDirtySets(readers CacheReaders) error {
 	// Drain all sets atomically (each set is individually atomic).
 	drainedStatic := e.dirtyNodesStatic.Drain()
 	drainedSubNodes := e.dirtySubscriptionNodes.Drain()
+	drainedSubUserinfo := e.dirtySubscriptionUserinfo.Drain()
 	drainedDynamic := e.dirtyNodesDynamic.Drain()
 	drainedLatency := e.dirtyNodeLatency.Drain()
 	drainedLeases := e.dirtyLeases.Drain()
@@ -129,6 +144,7 @@ func (e *StateEngine) FlushDirtySets(readers CacheReaders) error {
 	remerge := func() {
 		e.dirtyNodesStatic.Merge(drainedStatic)
 		e.dirtySubscriptionNodes.Merge(drainedSubNodes)
+		e.dirtySubscriptionUserinfo.Merge(drainedSubUserinfo)
 		e.dirtyNodesDynamic.Merge(drainedDynamic)
 		e.dirtyNodeLatency.Merge(drainedLatency)
 		e.dirtyLeases.Merge(drainedLeases)
@@ -137,28 +153,31 @@ func (e *StateEngine) FlushDirtySets(readers CacheReaders) error {
 	// Classify each dirty set into upsert values and delete keys.
 	upsertStatic, deleteStatic := classifyDirtySet(drainedStatic, readers.ReadNodeStatic)
 	upsertSubNodes, deleteSubNodes := classifyDirtySet(drainedSubNodes, readers.ReadSubscriptionNode)
+	upsertSubUserinfo, deleteSubUserinfo := classifyDirtySet(drainedSubUserinfo, readers.ReadSubscriptionUserinfo)
 	upsertDynamic, deleteDynamic := classifyDirtySet(drainedDynamic, readers.ReadNodeDynamic)
 	upsertLatency, deleteLatency := classifyDirtySet(drainedLatency, readers.ReadNodeLatency)
 	upsertLeases, deleteLeases := classifyDirtySet(drainedLeases, readers.ReadLease)
 
 	// Execute all writes in a single transaction.
 	if err := e.CacheRepo.FlushTx(FlushOps{
-		UpsertNodesStatic:       upsertStatic,
-		DeleteNodesStatic:       deleteStatic,
-		UpsertSubscriptionNodes: upsertSubNodes,
-		DeleteSubscriptionNodes: deleteSubNodes,
-		UpsertNodesDynamic:      upsertDynamic,
-		DeleteNodesDynamic:      deleteDynamic,
-		UpsertNodeLatency:       upsertLatency,
-		DeleteNodeLatency:       deleteLatency,
-		UpsertLeases:            upsertLeases,
-		DeleteLeases:            deleteLeases,
+		UpsertNodesStatic:          upsertStatic,
+		DeleteNodesStatic:          deleteStatic,
+		UpsertSubscriptionNodes:    upsertSubNodes,
+		DeleteSubscriptionNodes:    deleteSubNodes,
+		UpsertSubscriptionUserinfo: upsertSubUserinfo,
+		DeleteSubscriptionUserinfo: deleteSubUserinfo,
+		UpsertNodesDynamic:         upsertDynamic,
+		DeleteNodesDynamic:         deleteDynamic,
+		UpsertNodeLatency:          upsertLatency,
+		DeleteNodeLatency:          deleteLatency,
+		UpsertLeases:               upsertLeases,
+		DeleteLeases:               deleteLeases,
 	}); err != nil {
 		remerge()
 		return fmt.Errorf("flush: %w", err)
 	}
 
-	log.Printf("[state] flushed dirty sets: static=%d, sub_nodes=%d, dynamic=%d, latency=%d, leases=%d",
-		len(drainedStatic), len(drainedSubNodes), len(drainedDynamic), len(drainedLatency), len(drainedLeases))
+	log.Printf("[state] flushed dirty sets: static=%d, sub_nodes=%d, sub_userinfo=%d, dynamic=%d, latency=%d, leases=%d",
+		len(drainedStatic), len(drainedSubNodes), len(drainedSubUserinfo), len(drainedDynamic), len(drainedLatency), len(drainedLeases))
 	return nil
 }
